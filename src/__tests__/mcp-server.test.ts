@@ -3390,3 +3390,38 @@ describe('_actions never advertises a tool this server does not have (#390)', ()
     }
   });
 });
+
+describe('tool input element limit (GHSA-46jr-4wx8-v453)', () => {
+  async function callGetVersion(extra: unknown[]): Promise<{ isError?: boolean; text: string }> {
+    const server = new CoolifyMcpServer({
+      baseUrl: 'http://localhost:3000',
+      accessToken: 'test-token',
+    });
+    jest.spyOn(server['client'], 'getVersion').mockResolvedValue({ version: '4.3.0' } as any);
+    const client = new Client({ name: 'test', version: '0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const result = (await client.callTool({
+        name: 'get_version',
+        arguments: { padding: extra },
+      })) as { isError?: boolean; content: Array<{ text: string }> };
+      return { isError: result.isError, text: result.content[0]?.text ?? '' };
+    } finally {
+      await client.close();
+    }
+  }
+
+  it('refuses a call whose arguments hold more elements than any tool needs', async () => {
+    const result = await callGetVersion(new Array(10_001).fill(0));
+
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain('maximum of 10000 elements');
+  });
+
+  it('still accepts a call under the limit', async () => {
+    const result = await callGetVersion(new Array(100).fill(0));
+
+    expect(result.text).not.toContain('elements');
+  });
+});

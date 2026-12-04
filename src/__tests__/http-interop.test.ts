@@ -185,6 +185,25 @@ describe('HTTP mode interop with the reference MCP client', () => {
     });
     expect(tokens.access_token).toMatch(/^mcp_at_/);
 
+    // 6b. An authenticated body over the MCP size cap is refused before it is
+    // parsed (GHSA-46jr-4wx8-v453). 1.5 MiB passes the SDK's 4 MiB default,
+    // so this fails if the lowered cap is ever dropped.
+    const oversized = await fetch(resourceUrl, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${tokens.access_token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+        params: { padding: 'x'.repeat(1.5 * 1024 * 1024) },
+      }),
+    });
+    expect(oversized.status).toBe(413);
+
     // 7. Real MCP session over the network with the issued token.
     const client = new Client({ name: 'interop-test', version: '0.0.0' });
     const transport = new StreamableHTTPClientTransport(new URL(resourceUrl), {
