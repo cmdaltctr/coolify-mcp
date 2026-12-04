@@ -1,6 +1,7 @@
 {
   "name": "destinations",
-  "description": "Manage Coolify Docker network destinations: list/get/create/update/delete. list may be narrowed to one server; create is always server-scoped. This is destination placement support, not a generic networking subsystem.",
+  "title": "Manage destinations",
+  "description": "Manage Docker network destinations (Coolify v4.2+): get/create/update/delete. To list them use `list_destinations`. create needs server_uuid and network; update can only rename (Coolify does not allow changing the network). Coolify refuses to delete a destination that still has resources on it (409).",
   "annotations": {
     "destructiveHint": true
   },
@@ -10,7 +11,6 @@
       "action": {
         "type": "string",
         "enum": [
-          "list",
           "get",
           "create",
           "update",
@@ -43,6 +43,6 @@
     "required": [
       "action"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

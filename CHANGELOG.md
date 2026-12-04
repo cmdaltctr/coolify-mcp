@@ -7,6 +7,197 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Dev-agent primitives: `clone`, `shared_env`, `destinations`, and deployment rollback.** Three new tools (48 total) and two new `deployment` actions, all on Coolify's native endpoints, with no orchestration layer added. `clone` copies an application, database or service into a destination, and `clone_volumes: true` also copies persistent data. `shared_env` manages inherited team, project, environment and server variables. Values are masked by default, and `reveal: true` on `list` needs an exact `key`, the same rule as `env_vars`. `destinations` gets, creates, renames and deletes Docker network destinations; listing stays in the read-only `list_destinations`. `deployment` gains `rollback_images` and `rollback`. Clone, rollback, shared env and destination rename need Coolify v4.3+, and a 404 from those routes now says so. See `docs/adr/001-dev-agent-enablement-primitives.md`.
+
+### Changed
+
+- **`scheduled_tasks` `run_once` runs the command once on Coolify v4.3+.** It creates the throwaway task disabled and calls Coolify's execute-now route, so the command no longer risks running more than once before cleanup. Older instances without that route fall back to the previous every-minute cron task. The result's `execution_mode` (`native` or `cron_fallback`) says which path ran. Only a routing 404 triggers the fallback: 403, 422 and 500 errors are reported, never retried another way.
+- **The tool list costs about 9,100 tokens**, up from 8,300, for the three new tools.
+
+## [3.5.0] - 2026-09-14
+
+### Added
+
+- **`MCP_HOST` sets the HTTP listen address** (#418, @artgas1). HTTP mode has always listened on every interface. That is right in a container and wrong on a workstation, where the server answered on whatever network the machine was attached to. Unset keeps today's behaviour, so existing deployments are untouched; `MCP_HOST=127.0.0.1` keeps it on loopback. When set, the startup line names the bound address, and an unexpanded `${VAR}` in it is a startup error like the other HTTP variables.
+
+### Changed
+
+- **`search_docs` covers the restructured Coolify docs** (#420). Coolify reorganised its documentation, and the bundled index grew from 271 pages to 845, including the full API endpoint reference and the CLI. Results now link to current paths rather than to URLs that only redirect.
+
+### Upgrading from 3.4
+
+- **Drop-in.** No configuration changes. HTTP mode still listens on every
+  interface unless you set `MCP_HOST`, so container deployments behave exactly
+  as before.
+- **Running `coolify-mcp-http` outside a container?** Set `MCP_HOST=127.0.0.1`
+  so the server stops answering on every network your machine joins.
+
+## [3.4.0] - 2026-09-11
+
+### Added
+
+- **Destructive confirmation works on protocol revision `2026-07-28`** (#341). That revision removed server-initiated requests mid-call, so the elicitation prompt this server has always used simply stopped working: every guarded operation on a current claude.ai client aborted with `could not confirm with the user`, and no setting recovered it. Confirmation is now a two round-trip exchange on that era, unchanged on the 2025 era, chosen per call from the request itself. The summary you were shown is digested into signed state that the client echoes back, so an approval only authorises the blast radius it described — an emergency stop confirmed at 12 applications is refused rather than widened if 14 are running by the time you answer. Ten-minute expiry, fails closed, `MCP_REQUEST_STATE_KEY` to survive restarts. Blast-radius summaries now render in a stable order, so a reordering by Coolify cannot read as a changed blast radius and refuse an approval that was legitimately given.
+
+### Fixed
+
+- **The audit log no longer reports a failed confirmation as a human decline** (#408). The refusal category was recovered by matching a substring of the error text, so a timeout, a cancelled call or a client that could not be asked all recorded as `declined`. On the current protocol revision that was every destructive refusal, meaning the log answered "did someone approve this?" wrongly in exactly the case it exists for. The branch that knows why now says so, and `cancelled`, `unavailable` and `stale_confirmation` are distinguishable from a person saying no.
+- **A raised confirmation is no longer audited as a successful destructive call** (#341). On the two round-trip era one guarded operation writes two lines, and the first is a question. It recorded as `ok`, so anything counting successful destructive operations doubled every one. It now records as `awaiting_confirmation`, which is worth counting in its own right.
+- **HTTP audit lines carry the OAuth client id they always claimed to** (#408). It was read from `authInfo` on the handler context when the SDK hangs it off `http.authInfo`, so the field was silently absent from every line this server has ever written in HTTP mode.
+
+### Upgrading from 3.3
+
+- **Fixes a total outage of destructive operations on current clients.** If
+  your client speaks protocol revision `2026-07-28` — claude.ai does today —
+  every guarded operation on the remote server was aborting with `could not
+confirm with the user`, and no setting recovered it. This release is the fix.
+  Nothing changes for clients on the 2025 revisions, including the local stdio
+  server, which was never affected.
+- **Drop-in.** No required configuration. `MCP_REQUEST_STATE_KEY` is optional
+  and only matters if you run more than one replica, or would rather a redeploy
+  did not interrupt someone mid-confirmation.
+- **The audit log gained an outcome.** `awaiting_confirmation` marks the first
+  of the two lines a guarded operation now writes on that revision. Anything
+  counting successful destructive calls should skip it, and anything counting
+  refusals should know that `declined` now means a person actually said no.
+- **Blast-radius summaries are sorted.** The same resources always render in
+  the same order. If you diff these prompts, expect a one-off reshuffle.
+
+## [3.3.0] - 2026-09-11
+
+### Added
+
+- **Move a resource between environments** (#299). `application`, `database` and `service` take a `move` action, taking the target `environment_uuid`. "Promote this app from staging to production" now has an answer that is one call instead of recreating the resource and copying env vars across. Requires Coolify v4.2+; an older instance is told so by name rather than returning a bare 404. The confirmation says what a move actually does: containers keep running, and from the next deployment the resource uses the target environment's shared environment variables.
+- **Scheduled volume backups** (#305). `storages` gains `backup_set`, `backup_delete` and `backup_run` for application, database and service volumes (Coolify v4.2+). `backup_delete` removes the archives as well as the schedule, so it asks first, and points at `backup_set` with `enabled: false` for the "stop backing up but keep what I have" case. Note two upstream limits: Coolify has no endpoint to read a schedule back, so `find_issues` still cannot flag a volume with no backup; and `backup_set` replaces the whole schedule rather than merging, so omitted fields revert to their defaults.
+- **`COOLIFY_ACCESS_TOKEN_FILE`: rotate the Coolify token without restarting** (#398). A stdio server is spawned once per client session and a subprocess never sees a later change to its parent's environment, so rotating `COOLIFY_ACCESS_TOKEN` could not reach a running server. Point the new variable at a file and it is re-read whenever the file changes, taking effect on the next tool call. A `401` triggers exactly one retry, and only when a re-read actually produced a different token, so a rotation landing mid-call recovers while a genuinely bad token still fails on the first attempt. `doctor` reports the source, and for a file its path and age, never the value. Raised by a user who retired this server partly for this reason.
+- **Audit log for every tool call and every refusal** (#370). One JSON line per call carrying the tool, action, resource uuids, outcome, duration, and in HTTP mode the OAuth client id. On by default in HTTP mode, off over stdio, `COOLIFY_MCP_AUDIT` overrides either way. Refusals are distinguished from errors and carry a reason category, so "a human said no" reads differently from "the client could not be asked". Arguments and responses are never logged: identifiers come from a closed allowlist of key names, so a future argument carrying a secret cannot reach a log line without a deliberate edit. See the audit section in `docs/http-mode.md`.
+- **Privacy policy** ([PRIVACY.md](PRIVACY.md)). Written against the code, stating what the server collects (nothing), where the token goes (your Coolify instance and nowhere else), the one other outbound request it makes, and what the audit log does and does not record. Linked from the README and declared in `manifest.json`, both of which the Connectors Directory requires of a local connector.
+- **A display title on every tool** (#406). Tools now carry the spec's top-level `title` alongside `name`, so a client can show a person "Emergency stop" where the model reads `stop_all_apps`. Titles live in a table typed `Record<ToolName, string>`, so a new tool without one is a compile error rather than a blank label. The Connectors Directory requires a title on every submitted tool.
+
+### Changed
+
+- HTTP mode's audit line now reports what happened rather than what was asked. It previously peeked at the request body before dispatch, which could only name the tool; it is now written after the call completes and carries the outcome and duration.
+- **The Client ID Metadata Document fetch is bounded at 3 seconds** (#340), rather than inheriting the 10 second default. Claude allows 10 seconds for the whole of discovery, registration and token exchange, so one hop cannot be allowed to spend all of it. The `client_id` is a URL the caller chooses, so a host that connects and then stalls is entirely under their control.
+- **The published tool-list token figure is corrected from ~6,600 to ~8,300** (#406). The surface grew through 3.x and the README did not follow, because the budget gate sat ~1,400 tokens above the number the docs advertised and so never tripped. The gate no longer holds a number of its own: it reads the figure out of the README and derives its ceiling from it, bounded in both directions so neither the payload nor the published claim can drift away from the other. Titles account for ~300 of the increase; the rest was already there and unreported.
+
+### Fixed
+
+- **A loopback client can pick its own callback port** (#340). `redirect_uri` was matched by exact string equality, so a native client that registers `http://127.0.0.1/callback` and then calls back on the ephemeral port it actually bound was rejected mid-redirect with a generic `invalid_request`. RFC 8252 requires the port to be free at request time for loopback redirects, and it now is. The relaxation applies only to loopback: a remote https callback differing by port is still a different endpoint and is still refused.
+
+- README answers "why not Coolify's own MCP server?" directly, with a comparison against the built-in `/mcp` and the official CLI, and recommends the built-in outright for single-instance read-only use.
+- Test fixtures, docs examples and one README example prompt now use IANA-reserved `example.com` names instead of live third-party domains, and the blast-radius example reads the same way in the changelog as it does in `docs/security.md`. No behaviour change.
+
+### Upgrading from 3.2
+
+- **Drop-in for stdio users.** No config changes and no new required
+  variables. The tool count is unchanged at 45; three existing tools gained
+  actions rather than new tools appearing.
+- **HTTP mode now writes an audit line per tool call by default.** It is one
+  JSON line on stderr carrying the outcome, and it replaces the older
+  pre-dispatch line that could only name the tool. Anything parsing on the
+  `audit` key still matches, but the timing and the field set changed. Set
+  `COOLIFY_MCP_AUDIT=false` to turn it off.
+- **`move` and the volume backup actions need Coolify v4.2+.** On an older
+  instance they name the version requirement rather than returning a bare 404. Everything else works from v4.0.
+- **Tools now carry a display `title`.** Clients that show one will start
+  showing it; clients that do not are unaffected. This is why the published
+  tool-list figure moved.
+
+## [3.2.0] - 2026-09-10
+
+The client-surface release. The server now speaks all three MCP primitives instead of one: prompts you start as slash commands, resources your client can attach, and an `instructions` field that tells a model what this server is before it reads a single tool definition. `search_docs` works with no network at all. HTTP mode accepts Client ID Metadata Documents, which the spec now prefers over dynamic registration.
+
+Nothing here changes the tool surface. It is still 45 tools and `tools/list` is byte-identical, because prompts and resources are separate lists over separate protocol methods.
+
+### Upgrading from 3.1
+
+- **Drop-in.** No config changes, no new arguments, no tools added or removed.
+- **New in your client:** three slash commands (`troubleshoot_application`, `explain_failed_deploy`, `estate_health`) and two attachable resources (`coolify://overview` and `coolify://application/{uuid}`, instance-scoped in fleet mode). Client support for prompts and resources varies; a client that implements neither loses nothing, because every workflow is still reachable through the tools.
+- **`search_docs` no longer depends on coolify.io.** The index ships inside the package and refreshes in the background, so the first search on a cold start is instant and an outage is not a failure.
+- **HTTP mode: nothing to do.** `/register` still works for clients that need it. Clients supporting Client ID Metadata Documents now use those instead, which stops the OAuth state file growing by one client per fresh connection.
+- **Read-only mode is more honest.** `_actions` no longer suggests tools a read-only server does not register, and `explain_failed_deploy` is not offered there because its tool is absent.
+
+### Added
+
+- **Server `instructions`** (#339). The `initialize` response now carries orientation the tool names cannot: that tools are consolidated by `action`, what `list_*` and `get_*` return, the smart lookups on `diagnose_app` and `diagnose_server`, that `_actions` and `_pagination` are computed by the server, where the destructive confirmation boundary is, the tested Coolify range and the 4.2-only calls. Fleet mode adds the `instance` paragraph; read-only mode says so. Claude Code reads this field at session start and defers full tool definitions, so it is the first thing the model sees. Snapshotted and budgeted in the contract tests like the tool list.
+- **Client ID Metadata Documents in HTTP mode** (#340). The authorization server advertises `client_id_metadata_document_supported` and accepts an https URL as `client_id`, fetching the client's registration from that URL through the SSRF guard (public addresses only, pinned DNS, no redirects, 8 KB and 10 s caps) and validating it per the draft: the document's `client_id` must equal the URL by simple string comparison, `redirect_uris` follow the same rules as dynamic registration, and no shared-secret authentication method or `client_secret` is allowed. Documents are cached in memory for an hour and never persisted; fetch and validation errors are never cached. The consent page shows the hostname the identifier resolves to. Dynamic client registration at `/register` is unchanged, for clients that predate this, but the spec deprecates it and Claude prefers the document, which also stops the state volume growing by one client per fresh connection.
+- **`search_docs` works offline** (#372). The Coolify docs index (`llms.txt`, 271 pages, 46 KB) now ships inside the package as `src/data/coolify-docs.json` and is served immediately; one background refresh per process pulls the live file with a five-second timeout and swaps it in if it parses, so a search never waits on coolify.io and never fails because of it. `npm run docs:index` refreshes the bundle, the publish workflow refreshes it at release time, and a weekly workflow opens a PR when the committed copy falls behind the live site. The bundle is validated with the same parser the server runs (`src/lib/docs-index-parse.mjs`), so a file the script accepts is a file the server can read; a bundle that is missing or unreadable is healed from the live index once, in the foreground, and otherwise every search names the rebuild command. Behaviour when online is unchanged except faster; a live file that parses to nothing, or only partly, is logged once instead of silently serving an empty index.
+- **Prompts and resources (#371).** The server now exposes all three MCP primitives, not just tools. Three prompts ship as guided workflows a client shows as slash commands: `troubleshoot_application` (status and log tail, then configuration, ending in a cause and the smallest fix), `explain_failed_deploy` (which stage broke, quoting the evidence) and `estate_health` (known issues plus a status sweep, worst first). Two resources a client can attach: `coolify://overview` and `coolify://application/{uuid}`, instance-scoped in fleet mode. Prompts make no API call — pre-fetching would stall a slash command and would put attacker-influenceable build output in a user-role message, outside the untrusted-data boundary the tool layer puts around it. Resource reads go through the same client as every tool call, so the sanitizer applies and no URI takes a `reveal`. A prompt whose tools are not registered is not listed at all, so read-only mode drops `explain_failed_deploy` rather than offering a dead end. Separate lists over separate methods: the tools/list token budget is unchanged. [Docs](docs/prompts-and-resources.md).
+- `SECURITY.md`, and private vulnerability reporting enabled on the repository.
+
+### Changed
+
+- **Docs restructured for 3.x.** The README is now the front door only: three install paths (one-click, local, remote), "then run doctor", what it does, fleet and safety in a paragraph each, every one linking out. The reference moved into `docs/`: `tools.md` (the full table, how the surface is shaped, version compatibility, the gotchas the tools absorb), `fleet.md`, `doctor.md`, `security.md` (the elicitation and masking write-ups, verbatim from the old README), alongside the existing `http-mode.md`. The v2-era `## Design` token pitch is gone from the README; `docs/V3.md` retired to `docs/history/`. Less prose, more structure.
+- **Tool count has one source of truth.** `npm run check:tool-count` (CI-gated; `--fix` rewrites) compares every "N tools" claim in README, CLAUDE.md, `package.json`, `server.json` and `manifest.json` against the evals roster snapshot — the tools a default install actually exposes. The site's count now reads the same roster instead of counting `defineTool` registrations, which since 3.1 would have advertised the fleet-only `list_instances` to single-instance visitors.
+- **Coolify OpenAPI spec re-vendored** (#347) against upstream `main` as of 2026-09-09: 189 → 275 operations, `docs/openapi-chunks/` regenerated. No client route changed shape and no tool changed. The spec now documents `GET /team` in place of `GET /teams/current`; the old path is still routed upstream and is the only one that exists before 4.3.0, so the client keeps it. Everything upstream added and this server does not yet cover is listed in #386.
+- **Site** (coolify-mcp.stumason.dev): Install covers remote/OAuth and fleet and ends with doctor; a Docs section links the reference; JSON-LD `softwareVersion` is read from `package.json` at build (it said 2.17.0); `/llms.txt` and `/llms-full.txt` are generated from README and `docs/` at build for clients reading the site on someone's behalf.
+
+### Fixed
+
+- **`_actions` no longer suggests tools the server does not have** (#390). The next-step affordance was built from static lists, so a read-only server (`MCP_READONLY=true`) told clients to call `control` and `deployment` — tools it never registered. Suggestions are now filtered through the tools actually registered on that instance, in one place rather than at each call site. It matters more this release than last, because the new `instructions` field points the model at `_actions` explicitly.
+
+## [3.1.0] - 2026-09-09
+
+The fleet release. One server can now manage several Coolify instances, with every tool taking an `instance` and every destructive confirmation naming the one it targets — and a `doctor` command that turns "it's broken" into a one-line fix, because most reports of a broken MCP were the environment, not the server. Cloudflare Access service tokens, a startup self-check, and two contributor fixes round it out.
+
+Thanks to the people whose reports and PRs shaped this release: @Tchorizo (#364), @ninelhodzic (#345), @mediafill (#164, the original fleet ask), @StreamlinedStartup (the #292 audit doctor now runs itself), the hospital-reunioes, Clawith and herdctl teams whose failure stories became doctor's checks, and @ubranch, @daniel-rudaev, @follox42, @kashik0i and @rudo50647 whose estates set the bar for fleet mode.
+
+### Upgrading from 3.0
+
+- **Drop-in.** Single-instance configs are byte-identical on `tools/list`; no config changes, no new arguments, no new tools until you add `COOLIFY_INSTANCES`.
+- **One behaviour change:** `env_vars` with `reveal: true` now requires a `key`. Bulk plaintext reads of every variable are rejected — read one variable at a time.
+- **New commands:** `npx @masonator/coolify-mcp doctor` (add `--json`) verifies a setup end to end. Run it first when anything looks wrong.
+
+### Added
+
+- **`environments { action: 'verify_app' }`** (#345, @ninelhodzic): prove that one exact application is bound to one exact environment of one exact project, using only the application-detail and project/environment endpoints — never a list — and fail closed on any drift (application uuid, `environment_id`, environment name, project). Returns `{ verified, application_uuid, environment: { id, uuid, name } }` so a pre-mutation guard needs one call, not three. Folded into `environments` rather than shipped as a 46th tool, because every top-level tool costs tokens on every session.
+
+- **`doctor` CLI** (#368): `npx @masonator/coolify-mcp doctor` (or `--json`) turns "it's broken" into a one-line fix. Checks: config shapes (the startup self-check plus required-var presence), Coolify reachability with response time — naming **Cloudflare Access interception** specifically when the wall is a 302 to the Access login page; token acceptance; Coolify version against the tested range (4.0.x – 4.3.x); the token's **abilities** — `read` proven by the token check, `deploy` via a side-effect-free probe of the ability-gated `GET /deploy` (no params, so no controller can act), distinguishing a missing ability from Coolify's Member-role hard block by the upstream 403 body; `write` is reported as undetermined, honestly, because Coolify has neither a token-introspection endpoint (#369) nor any write-gated GET that could be probed without side effects; and whether the API routing catch-all still has the shape our v4.2 method-fallback detection reads (#292's audit, running itself). Every check reports pass/warn/fail/skipped with a fix line; exit code 1 on any failure; no secret is ever printed — variable names and statuses only. Credit to the failure reports that shaped the checks: pedrorezendefig/hospital-reunioes#312 (the Keychain `${VAR}` story), dataelement/Clawith#717, edspencer/herdctl#182, and @StreamlinedStartup's #292 audit.
+
+- **Fleet mode** (#367): one server, several Coolify instances. `COOLIFY_INSTANCES` (a JSON array of `{name, url, token[, headers]}`) adds instances next to the existing single-instance vars, which define the default. With more than one instance every tool gains an optional `instance` argument (omitted = default; unknown = rejected with the valid names before any request), `list_instances` reports name/URL/default/live version (never a token), and every destructive confirmation names the instance it targets. Each instance has its own `CoolifyClient`, so version-era handling and the v4.2 method-fallback cache stay per instance. Single-instance configs are byte-for-byte unchanged on `tools/list` — the fleet surface only exists once there is something to choose between, which is also how the ~7.7k-token single-instance tool list stays inside its gate while the fleet list gets its own budget. Trust model: a fleet is one trust domain; HTTP mode's proof of access validates against the default instance only, and agencies with a Coolify per client should run a server per client. Asked for by @mediafill (#164), and shaped by the estates of @ubranch, @daniel-rudaev, @follox42, @kashik0i and @rudo50647.
+
+- **Startup config self-check** (#368, first slice). Both entry points now inspect the environment before serving anything and say what is wrong with it on stderr: an unexpanded `${VAR}` placeholder that a launcher failed to substitute (the macOS Keychain failure that cost one team their whole integration), a line break pasted into the token or a header credential (fetch would refuse to send it), leading whitespace on the token (it becomes part of the credential and 401s every call — trailing whitespace is normalized away by fetch and deliberately not flagged), an unusable `COOLIFY_BASE_URL`, or a base URL that already ends in `/api/v1` (the server appends that itself, so every call would 404). Fatal problems are listed together and refuse startup; survivable ones print as warnings. Messages name the variable and the shape of the problem — never the value.
+- **Cloudflare Access service tokens for the Coolify base URL** (#373). If your Coolify control plane sits behind Cloudflare Access, set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` (Cloudflare's own names) and every request to `COOLIFY_BASE_URL` — tool calls and HTTP mode's authorize-time token validation alike — carries the `CF-Access-Client-Id`/`CF-Access-Client-Secret` headers. The headers attach to base-URL requests only, never to any other fetch. Setting one variable without the other is a startup error (both or neither). Documented in `docs/http-mode.md`, including the internal-Docker-network alternative that avoids Cloudflare entirely when the container runs next to Coolify.
+
+### Changed
+
+- **`env_vars` rejects `reveal: true` without a `key`** (#364, @Tchorizo). Bulk plaintext reads of every variable were the one call whose failure mode is dumping every secret; reveal now requires the exact key you want. Read one variable at a time, and expect two rows per key on applications (production + preview twin).
+
+### Fixed
+
+- **`env_vars` exact-key reveal now returns a value or a capability error** (Tchori-Labs/infra#137). Application lists request the full env-var representation when `key` and `reveal: true` are supplied, then filter to that exact key. Reveal without a key is rejected before the API call, and APIs/tokens that omit both `value` and `real_value` return a clear sensitive-read capability error instead of claiming success. Coolify exposes only the collection env endpoint; there is no supported per-variable GET or reveal query flag.
+- **`docs/http-mode.md` no longer tells you to deploy the retired `v3` branch.** HTTP mode ships on `main` since 3.0.0; the guide and its restart-loop troubleshooting entry now say so.
+
+## [3.0.0] - 2026-09-08
+
+The remote release. 3.0 can run as a container inside your Coolify instance and serve remote MCP clients over Streamable HTTP behind OAuth 2.1 — claude.ai, Claude Desktop and Claude Code all connect with nothing installed locally. For stdio users nothing moves: same entry point, same tools (now 45), and the wire-visible change from the SDK swap is limited to the declared JSON Schema draft.
+
+### Upgrading from 2.x
+
+- **stdio (npx / MCPB / local config): drop-in.** `dist/index.js` is untouched; HTTP mode is a second, additive entry point (`dist/http.js`). No config changes required.
+- **The 2.x line moves to the `v2` branch** and receives security-only backports until the end of January 2027. New features land on 3.x only.
+- **HTTP mode token lifecycle, if you deploy it:** refresh tokens rotate on every use, and a replayed (already-used) refresh token revokes the whole token family — that is reuse detection working, not a bug. The refresh TTL is 8 hours, rolling: clients in active use never re-authenticate; a client idle for more than 8 hours signs in again.
+- **Remote clients cannot run destructive operations in 3.0.** Confirmation prompts (elicitation) fail closed over HTTP, so delete/stop-all class tools refuse rather than act unconfirmed. Use stdio for destructive work, or wait for a 3.x that carries a remote confirmation path. `MCP_READONLY=true` serves an observability-only surface.
+
+### Added
+
+- **HTTP mode (#303): run the server as a container inside Coolify and connect remote MCP clients over Streamable HTTP with OAuth 2.1.** A second entry point (`dist/http.js`, additive; stdio is untouched) serves the same 45 tools behind a built-in OAuth 2.1 authorization server: dynamic client registration (RFC 7591), PKCE-required authorization code flow, rotating refresh tokens with reuse detection, audience-bound opaque tokens (RFC 8707), and AS/protected-resource metadata discovery (RFC 8414/9728). Authorisation is "Coolify token as proof of access": at authorize time you present your own Coolify API token, the container validates it against `GET /teams/current` and discards it — the container acts only with its env-configured token, no client ever receives a Coolify credential, and there is no secrets store (the state volume holds registered clients and token hashes only). In HTTP mode destructive operations require a human via elicitation (fail closed), and `MCP_READONLY=true` serves an observability-only surface by never registering mutating tools. Ships with a Dockerfile, a GHCR image workflow, and a Coolify compose template — see `docs/http-mode.md`.
+
+- **Three Coolify API parameters the tools never exposed** (#351, reported by a field-tester on 2.19.3). `service create` now takes `destination_uuid` (and `environment_uuid`) — on a server with more than one Docker network `POST /services` refuses without it, so creating a service there was impossible through the MCP even though `application` and `database` already accepted it. `database` gains an `update` action over the existing `PATCH /databases/{uuid}` client method, which is how you expose an existing database on a public port (`is_public` + `public_port`) or change its limits and credentials; `public_port: null` clears an assigned port, and create-only fields are stripped before the PATCH. `service create` and `update` now take `is_container_label_escape_enabled`; `service update` also takes `connect_to_docker_network`, the toggle that attaches a stack to the shared `coolify` network so two stacks can resolve each other by container name, (the label-escape flag is the Traefik basic-auth prerequisite that was documented as UI-only). The update payload is an explicit pick now instead of every tool argument spread into the PATCH. Going public (`is_public: true`, on `database update` or `create`) asks for confirmation like a delete does, since it is the widest non-delete change in the surface; changing any credential (user or password) on `update` asks for confirmation too, since every app holding the old value breaks on the spot; one call that both exposes and rotates gets one prompt naming both, and an `update` with nothing to change is refused instead of sending an empty PATCH. New read-only `list_destinations` tool (`GET /destinations`, or `/servers/{uuid}/destinations` with `server_uuid`; Coolify v4.2+, older instances 404) so the `destination_uuid` value is discoverable without the browser.
+
+### Changed
+
+- **SDK v2 (`@modelcontextprotocol/server`)** (#259): the stateless split-package core replaces `@modelcontextprotocol/sdk`. Tool surface is unchanged; the only wire-visible difference is the declared JSON Schema draft on `tools/list` (draft-07 → 2020-12).
+
+### Security
+
+- **Lockfile bumped past four npm advisories** (#363, applied on the 2.x line and carried here). `npm audit fix` for `fast-uri` (high: SSRF and host-confusion, GHSA-5jgf/f65p/fph4/jqff), `qs` and `@humanfs/node` (moderate). On 2.x this only unblocked the CI audit gate — the stdio server never loads the SDK's express paths. In 3.0's HTTP mode the express stack is live, so these resolutions (and the `body-parser` fix this branch's tree already carries) are load-bearing, not just hygiene.
+
+## [2.19.4] - 2026-08-22
+
+The field-test follow-ups from #336, contributed by the field-tester. The headline is an upstream bug: `GET /databases` can drop whole database types, and `list_databases` now repairs that from `/resources`.
+
 ### Fixed
 
 - **`list_databases` no longer silently drops whole database types** (#336, item 1). Coolify keeps a per-type id sequence and `GET /databases` merges the per-type collections keyed on that id, so two types sharing ids shadow each other — verified live upstream: 2 standalone Postgres + 2 standalone Dragonfly, both pairs ids 1 and 2, returned only the Dragonflys. `/resources` reports every database correctly, so `listDatabases` now fetches both and merges the rows `/databases` dropped back in by uuid (every `standalone-*` resource type is a database). The merge is a no-op when `/databases` is complete, and if `/resources` fails the plain `/databases` result is returned unchanged. `get_infrastructure_overview` database counts and `find_issues` database coverage are repaired by the same merge, since both go through `listDatabases`.
@@ -16,7 +207,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Development-agent primitives without an orchestration layer.** A consolidated `clone` tool now uses Coolify's native application, database, and service clone endpoints; `deployment` gains `rollback_images` and `rollback`; `shared_env` manages inherited team/project/environment/server variables with the existing masked-by-default `reveal` semantics; and `destinations` provides the Docker destination CRUD needed by resource creation. `scheduled_tasks(action="run_once")` now prefers Coolify's execute-now endpoint and falls back to the existing cron path only when an older server lacks that route. The vendored Coolify OpenAPI and generated chunks were refreshed from upstream snapshot `7fd678d9073428dc315267ce0c1ab6d8b9582340`.
 - **`find_issues` folds in signals it already had in hand** (#336, item 5). An app in `running:unknown` and an available proxy patch upgrade used to produce zero findings. Issues now carry a `severity` (`critical` | `warning`): resources running with unknown health warn (running container, no working healthcheck — a failure would go undetected), and servers with an available Traefik update warn with the version pair (`traefik_outdated_info` only exists on `GET /servers/{uuid}`, so each listed server is fetched individually; shape verified live against v4.3.7). The `unhealthy_*`/`unreachable_servers` summary counts keep their pre-existing critical-only meaning; warnings are counted separately in `summary.warnings`.
 
 ## [2.19.3] - 2026-08-06
@@ -106,7 +296,7 @@ No runtime changes. Safe to skip; nothing to upgrade for.
 ### Added
 
 - **Human confirmation for destructive operations** (#261). `stop_all_apps` was gated on a `confirm: true` parameter the _model_ fills in — the model confirming with itself. On clients supporting [elicitation](https://modelcontextprotocol.io/specification/2025-06-18/changelog) the confirmation now happens in client UI, outside the model's control. Covers `stop_all_apps`, `redeploy_project`, `restart_project_apps`, `system disable_api`, the application / database / service / project / environment deletes, and `bulk_env_update` above three apps.
-- Prompts state their blast radius: "take down 12 running applications (api, worker, cockpit and 4 more) across 3 servers?". Delete prompts spell out volume destruction — `delete_volumes` defaults to `true` upstream, so omitting it destroys the data. Project deletes count applications, databases and services. Env var values are never shown.
+- Prompts state their blast radius: "take down 12 running applications (api, worker, dashboard and 4 more) across 3 servers?". Delete prompts spell out volume destruction — `delete_volumes` defaults to `true` upstream, so omitting it destroys the data. Project deletes count applications, databases and services. Env var values are never shown.
 - Progressive enhancement: clients without elicitation (Claude Desktop, claude.ai) behave exactly as before. Once a client advertises support it fails closed — decline, cancel, timeout and transport errors all abort. The tool call's abort signal is threaded through, so a client giving up at 60s cannot leave a prompt live that executes at t=90s.
 - `COOLIFY_MCP_ELICITATION=off` escape hatch, for a client that advertises elicitation but does not implement it.
 - Tool count unchanged at 44.
@@ -211,7 +401,7 @@ No runtime changes. Safe to skip; nothing to upgrade for.
 
 ### Added
 
-- **`custom_network_aliases` on `application` update** (#254) — gives an app container a stable DNS name for app-to-app traffic on a shared network. App containers get `<uuid>-<deploy-suffix>` container names that change every deploy (only databases get a uuid hostname), so this field is the only way to wire e.g. `ASR_URL=http://edator-asr:9000` between apps. Added to `UpdateApplicationRequest` and the `application` tool schema (update only — Coolify's create endpoints don't accept it).
+- **`custom_network_aliases` on `application` update** (#254) — gives an app container a stable DNS name for app-to-app traffic on a shared network. App containers get `<uuid>-<deploy-suffix>` container names that change every deploy (only databases get a uuid hostname), so this field is the only way to wire e.g. `ASR_URL=http://media-asr:9000` between apps. Added to `UpdateApplicationRequest` and the `application` tool schema (update only — Coolify's create endpoints don't accept it).
 - **MCPB bundle for one-click Claude Desktop install** — every release now attaches `coolify-mcp.mcpb` to the GitHub release; drag it into Claude Desktop Settings → Extensions and enter your Coolify URL + token. Built from `manifest.json` via `@anthropic-ai/mcpb` in the publish workflow. No Node install or JSON config editing needed.
 - **Automated MCP Registry publishing** — the publish workflow now pushes `server.json` to registry.modelcontextprotocol.io via `mcp-publisher` (GitHub OIDC) on every release, so the registry listing can no longer go stale.
 

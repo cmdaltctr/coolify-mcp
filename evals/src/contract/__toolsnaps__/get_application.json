@@ -1,5 +1,6 @@
 {
   "name": "get_application",
+  "title": "Application details",
   "description": "App details. Credentials (webhook secrets, basic-auth password, compose bodies, labels) are masked by default; pass reveal: true when you explicitly need them.",
   "annotations": {
     "readOnlyHint": true
@@ -17,6 +18,6 @@
     "required": [
       "uuid"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

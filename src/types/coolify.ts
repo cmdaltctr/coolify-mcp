@@ -7,11 +7,23 @@
 // Configuration
 // =============================================================================
 
-export interface CoolifyConfig {
+/**
+ * How to reach one Coolify instance.
+ *
+ * Exactly one token source is required, and the union says so rather than
+ * leaving it to a runtime check: `accessToken` from the environment, or
+ * `accessTokenFile` pointing at a path that is re-read when it changes (#398).
+ * A spawned server never sees a later change to its parent's environment, so
+ * the file is what makes rotating a token without a restart possible. When both
+ * are present the file wins.
+ */
+export type CoolifyConfig = {
   baseUrl: string;
-  accessToken: string;
   customHeaders?: Record<string, string>;
-}
+} & (
+  | { accessToken: string; accessTokenFile?: string }
+  | { accessToken?: string; accessTokenFile: string }
+);
 
 // =============================================================================
 // Common Types
@@ -29,6 +41,73 @@ export interface DeleteOptions {
   deleteVolumes?: boolean;
   dockerCleanup?: boolean;
   deleteConnectedNetworks?: boolean;
+}
+
+/**
+ * Response from `POST /{applications,databases,services}/{uuid}/move` (Coolify v4.2+).
+ *
+ * Upstream frames the move as "a purely organizational change — running
+ * containers are not affected", so this returns the resource's new coordinates
+ * rather than a deployment. The delayed consequence is in `environment_uuid`:
+ * on its next deployment the resource picks up the *target* environment's
+ * shared environment variables.
+ */
+export interface MoveResourceResponse {
+  message: string;
+  uuid?: string;
+  project_uuid?: string;
+  environment_uuid?: string;
+}
+
+/**
+ * Body for `PUT /{applications,databases,services}/{uuid}/storages/{storage_uuid}/backups`
+ * (Coolify v4.2+).
+ *
+ * **These are replace semantics, not merge.** Upstream declares the schema
+ * `additionalProperties: false` with `frequency` as the only required field and
+ * a default on every other one, so a PUT that omits `save_s3` does not leave the
+ * existing value alone — it sets it to `false`. Combined with the absence of any
+ * GET route for a schedule (verified against `VolumeBackupsController`, which
+ * defines only PUT, DELETE and the run POST), there is no way to read the
+ * current settings back before replacing them. Callers must send the full
+ * intended schedule every time.
+ */
+export interface VolumeBackupScheduleRequest {
+  /** Cron expression, e.g. `0 2 * * *`. The only required field. */
+  frequency: string;
+  enabled?: boolean;
+  save_s3?: boolean;
+  disable_local_backup?: boolean;
+  stop_during_backup?: boolean;
+  s3_storage_uuid?: string | null;
+  retention_amount_locally?: number;
+  retention_days_locally?: number;
+  retention_max_storage_locally?: number;
+  retention_amount_s3?: number;
+  retention_days_s3?: number;
+  retention_max_storage_s3?: number;
+  timeout?: number;
+}
+
+/** Response from setting a volume backup schedule. Echoes the stored schedule. */
+export interface VolumeBackupScheduleResponse {
+  uuid: string;
+  message: string;
+  storage_uuid: string;
+  storage_type: 'persistent' | 'directory';
+  frequency: string;
+  enabled: boolean;
+  save_s3: boolean;
+  disable_local_backup: boolean;
+  stop_during_backup: boolean;
+  s3_storage_uuid?: string | null;
+  retention_amount_locally: number;
+  retention_days_locally: number;
+  retention_max_storage_locally: number;
+  retention_amount_s3: number;
+  retention_days_s3: number;
+  retention_max_storage_s3: number;
+  timeout: number;
 }
 
 export interface MessageResponse {
@@ -153,6 +232,20 @@ export interface ServerResource {
 export interface ServerDomain {
   ip: string;
   domains: string[];
+}
+
+/** A Docker network destination attached to a server (GET /destinations). */
+export interface Destination {
+  uuid: string;
+  name: string;
+  network: string;
+  // The spec declares no `required` list for Destination. uuid/name/network
+  // are typed required anyway because a destination without them is unusable
+  // as a `destination_uuid` target; everything else may be absent at runtime.
+  type?: 'standalone' | 'swarm';
+  server_uuid?: string;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface ServerValidation {
@@ -306,6 +399,17 @@ export interface Application {
   server_uuid?: string;
   created_at: string;
   updated_at: string;
+}
+
+/**
+ * Minimal proof that one exact application belongs to one exact environment.
+ * Deliberately excludes embedded resources and configuration so callers do not
+ * need a project or environment enumeration to bind the two identities.
+ */
+export interface ApplicationEnvironmentVerification {
+  verified: true;
+  application_uuid: string;
+  environment: { id: number; uuid: string; name: string };
 }
 
 export interface CreateApplicationPublicRequest {
@@ -653,7 +757,8 @@ export interface UpdateDatabaseRequest {
   description?: string;
   image?: string;
   is_public?: boolean;
-  public_port?: number;
+  public_port?: number | null;
+  public_port_timeout?: number;
   limits_memory?: string;
   limits_memory_swap?: string;
   limits_memory_swappiness?: number;
@@ -884,14 +989,15 @@ export interface CreateServiceRequest {
   destination_uuid?: string;
   instant_deploy?: boolean;
   docker_compose_raw?: string; // Raw or base64 docker-compose YAML (auto-encoded by client)
+  is_container_label_escape_enabled?: boolean;
 }
 
 /**
  * CRITICAL: When updating services with Traefik basic auth labels
  *
- * 1. MANUAL STEP REQUIRED: You MUST disable "Escape characters in labels" in Coolify UI
- *    - Navigate to: Service Settings > Advanced > Container Label Character Escaping
- *    - This setting CANNOT be changed via API
+ * 1. You MUST disable "Escape characters in labels" on the service first:
+ *    pass `is_container_label_escape_enabled: false` on `service update`
+ *    (or Service Settings > Advanced > Container Label Character Escaping in the UI)
  *    - Without this, Coolify will double-escape $ signs, breaking htpasswd
  *
  * 2. Even with escaping disabled, Traefik still requires $$ in htpasswd hashes
@@ -910,6 +1016,10 @@ export interface UpdateServiceRequest {
   name?: string;
   description?: string;
   docker_compose_raw?: string; // Raw or base64 docker-compose YAML (auto-encoded by client)
+  /** Attach the stack to the shared `coolify` network so other stacks can resolve its containers by name. */
+  connect_to_docker_network?: boolean;
+  instant_deploy?: boolean;
+  is_container_label_escape_enabled?: boolean;
 }
 
 /**
@@ -1083,25 +1193,13 @@ export interface CreateSharedEnvResponse {
 }
 
 // =============================================================================
-// Destination Types
+// Destination write types (the Destination read shape is with the server types)
 // =============================================================================
-
-export type DestinationType = 'standalone' | 'swarm';
-
-export interface Destination {
-  uuid: string;
-  name: string;
-  network: string;
-  type: DestinationType;
-  server_uuid?: string;
-  created_at?: string;
-  updated_at?: string;
-}
 
 export interface CreateDestinationRequest {
   network: string;
   name?: string;
-  type?: DestinationType;
+  type?: 'standalone' | 'swarm';
 }
 
 export interface UpdateDestinationRequest {

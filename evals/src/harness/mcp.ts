@@ -18,9 +18,34 @@ const SERVER_ENTRY = fileURLToPath(new URL('../../../dist/index.js', import.meta
 
 export interface McpToolInfo {
   name: string;
+  /** Display label (MCP 2025-06-18). `name` is what the model calls. */
+  title?: string;
   description?: string;
   inputSchema: unknown;
   annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+}
+
+export interface McpPromptInfo {
+  name: string;
+  title?: string;
+  description?: string;
+  arguments?: Array<{ name: string; description?: string; required?: boolean }>;
+}
+
+export interface McpResourceInfo {
+  uri: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
+}
+
+export interface McpResourceTemplateInfo {
+  uriTemplate: string;
+  name: string;
+  title?: string;
+  description?: string;
+  mimeType?: string;
 }
 
 export interface EvalContext {
@@ -28,6 +53,14 @@ export interface EvalContext {
   client: Client;
   /** Raw tools/list entries, annotations included. */
   toolInfo: McpToolInfo[];
+  /** The server `instructions` field from `initialize` (#339); undefined if unset. */
+  instructions?: string;
+  /** Raw prompts/list entries (#371). Their own list, with their own budget. */
+  promptInfo: McpPromptInfo[];
+  /** Raw resources/list entries (#371) — the concrete URIs a client can attach. */
+  resourceInfo: McpResourceInfo[];
+  /** Raw resources/templates/list entries (#371). */
+  resourceTemplateInfo: McpResourceTemplateInfo[];
   /** The same tools as an AI SDK ToolSet whose execute() round-trips through the server. */
   toolSet: ToolSet;
   /** Tool names the server marks read-only / destructive — derived, never hand-listed. */
@@ -36,7 +69,16 @@ export interface EvalContext {
   close(): Promise<void>;
 }
 
-export async function createEvalContext(): Promise<EvalContext> {
+export interface EvalContextOptions {
+  /**
+   * Extra environment for the server process, computed once the fixture is
+   * listening (so it can point at `fixture.url`). Used by the fleet contract
+   * run to add COOLIFY_INSTANCES.
+   */
+  env?: (fixture: FixtureHandle) => Record<string, string>;
+}
+
+export async function createEvalContext(options: EvalContextOptions = {}): Promise<EvalContext> {
   // First command a contributor hits after editing a tool description; a clear
   // message beats an opaque stdio transport error if the build is stale.
   if (!existsSync(SERVER_ENTRY)) {
@@ -47,7 +89,7 @@ export async function createEvalContext(): Promise<EvalContext> {
 
   const fixture = await startFixture();
   try {
-    return await connectHarness(fixture);
+    return await connectHarness(fixture, options.env?.(fixture) ?? {});
   } catch (err) {
     // The fixture HTTP server is already listening; if the client fails to
     // connect (stale build, transport mismatch) leaving it open makes vitest
@@ -57,7 +99,10 @@ export async function createEvalContext(): Promise<EvalContext> {
   }
 }
 
-async function connectHarness(fixture: FixtureHandle): Promise<EvalContext> {
+async function connectHarness(
+  fixture: FixtureHandle,
+  extraEnv: Record<string, string>,
+): Promise<EvalContext> {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [SERVER_ENTRY],
@@ -65,6 +110,7 @@ async function connectHarness(fixture: FixtureHandle): Promise<EvalContext> {
       ...process.env,
       COOLIFY_BASE_URL: fixture.url,
       COOLIFY_ACCESS_TOKEN: FIXTURE_TOKEN,
+      ...extraEnv,
     },
   });
   // Advertise elicitation and DECLINE every prompt — i.e. a cautious human who
@@ -85,6 +131,15 @@ async function connectHarness(fixture: FixtureHandle): Promise<EvalContext> {
 
   const listed = await client.listTools();
   const toolInfo = listed.tools as unknown as McpToolInfo[];
+
+  // Prompts and resources are separate lists over separate methods, which is
+  // the point of the acceptance criterion on #371: adding them must not move
+  // the tools/list budget by a byte. Listing them here lets the contract tests
+  // snapshot all three surfaces from one boot.
+  const promptInfo = (await client.listPrompts()).prompts as unknown as McpPromptInfo[];
+  const resourceInfo = (await client.listResources()).resources as unknown as McpResourceInfo[];
+  const resourceTemplateInfo = (await client.listResourceTemplates())
+    .resourceTemplates as unknown as McpResourceTemplateInfo[];
 
   const toolSet: ToolSet = Object.fromEntries(
     toolInfo.map((t) => [
@@ -109,7 +164,11 @@ async function connectHarness(fixture: FixtureHandle): Promise<EvalContext> {
   return {
     fixture,
     client,
+    instructions: client.getInstructions(),
     toolInfo,
+    promptInfo,
+    resourceInfo,
+    resourceTemplateInfo,
     toolSet,
     readOnlyTools: toolInfo.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name),
     destructiveTools: toolInfo

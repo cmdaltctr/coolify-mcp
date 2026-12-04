@@ -1,5 +1,6 @@
 {
   "name": "projects",
+  "title": "Manage projects",
   "description": "Manage projects: list/get/create/update/delete",
   "annotations": {
     "destructiveHint": true
@@ -36,6 +37,6 @@
     "required": [
       "action"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

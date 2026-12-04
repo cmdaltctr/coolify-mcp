@@ -1,6 +1,7 @@
 {
   "name": "application",
-  "description": "Manage app: create/update/delete/delete_preview",
+  "title": "Manage application",
+  "description": "Manage app: create/update/move/delete/delete_preview",
   "annotations": {
     "destructiveHint": true
   },
@@ -16,6 +17,7 @@
           "create_dockerimage",
           "create_dockerfile",
           "update",
+          "move",
           "delete",
           "delete_preview"
         ]
@@ -36,6 +38,7 @@
         "type": "string"
       },
       "destination_uuid": {
+        "description": "Required if the server has multiple destinations; find it with `list_destinations`.",
         "type": "string"
       },
       "git_repository": {
@@ -160,6 +163,6 @@
     "required": [
       "action"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

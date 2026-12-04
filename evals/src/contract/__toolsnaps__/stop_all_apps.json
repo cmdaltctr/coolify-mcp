@@ -1,5 +1,6 @@
 {
   "name": "stop_all_apps",
+  "title": "Emergency stop all apps",
   "description": "EMERGENCY: Stop all running apps",
   "annotations": {
     "destructiveHint": true
@@ -15,6 +16,6 @@
     "required": [
       "confirm"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

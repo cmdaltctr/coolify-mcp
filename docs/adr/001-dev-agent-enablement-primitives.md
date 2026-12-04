@@ -75,4 +75,15 @@ All new tools carry the `DESTRUCTIVE` MCP annotation. Destructive operations ret
 - Source changes: `src/types/coolify.ts`, `src/lib/coolify-client.ts`, `src/lib/mcp-server.ts`
 - Upstream architectural reference: `StuMason/coolify-mcp`
 - Coolify API reference: `coollabsio/coolify`
-- Live validation: Coolify v4.3.10 at `coolify.praxis.my` (disposable instance, full matrix, all disposable resources cleaned up)
+- Live validation: a disposable Coolify v4.3.10 instance (full matrix, all disposable resources cleaned up)
+
+## Addendum: 2026-12-04, merge with upstream `main`
+
+The branch was merged with `main` at `dc3d4bba` (102 commits ahead of the original baseline). Upstream had changed in ways that affect points 4, 5 and the Neutral notes above:
+
+- **Destinations listing moved out of `destinations`.** Upstream added a read-only `list_destinations` tool (#351). `destinations` now has `get`, `create`, `update` and `delete` only. Two list paths would confuse tool selection, and a list action inside a destructive tool disappears in read-only mode (#303).
+- **`shared_env` reveal follows the `env_vars` rule.** `list` with `reveal: true` needs an exact `key`, so one request cannot return every secret in a scope. When Coolify withholds a requested value, the tool reports the missing `read:sensitive` permission instead of an empty value.
+- **The `run_once` cleanup warning names the mode.** In native mode the throwaway task is disabled, so a failed delete no longer claims the task "will keep firing every minute".
+- **Version requirements.** Clone, rollback, shared env, destination rename and execute-now first appear in Coolify `v4.3.0` `routes/api.php`; destination get/list/create/delete in `v4.2.0`. A 404 from these routes now names the version.
+- **Counts.** 48 tools (upstream reached 45 meanwhile). The tool list costs about 9,100 tokens, up from 8,300; the published figure in `README.md` and `docs/tools.md` was updated to match.
+- **OpenAPI.** Upstream re-vendored the same spec independently (#387), so the merge keeps upstream's copy and chunks.

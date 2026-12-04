@@ -1,5 +1,6 @@
 {
   "name": "hetzner",
+  "title": "Hetzner cloud",
   "description": "Hetzner cloud: list_locations/list_server_types/list_images/list_ssh_keys/create_server",
   "annotations": {
     "destructiveHint": false
@@ -57,6 +58,6 @@
     "required": [
       "action"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

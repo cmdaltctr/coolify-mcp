@@ -2,8 +2,8 @@
   "manifest_version": "0.2",
   "name": "coolify-mcp",
   "display_name": "Coolify MCP",
-  "version": "2.19.3",
-  "description": "47 optimized tools for managing Coolify infrastructure, diagnostics, and docs search",
+  "version": "3.5.0",
+  "description": "48 optimized tools for managing Coolify infrastructure, diagnostics, and docs search",
   "author": {
     "name": "Stuart Mason",
     "url": "https://stumason.dev"
@@ -11,6 +11,7 @@
   "homepage": "https://stumason.dev",
   "documentation": "https://github.com/StuMason/coolify-mcp#readme",
   "support": "https://github.com/StuMason/coolify-mcp/issues",
+  "privacy_policies": ["https://github.com/StuMason/coolify-mcp/blob/main/PRIVACY.md"],
   "repository": {
     "type": "git",
     "url": "https://github.com/StuMason/coolify-mcp"

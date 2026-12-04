@@ -37,7 +37,7 @@ The refreshed `docs/coolify-openapi.yaml` was copied unchanged from that Coolify
 - Cloning remains one `clone` resource tool.
 - Rollback is part of the existing `deployment` tool.
 - Shared inherited configuration stays separate from resource-specific `env_vars`.
-- Docker destination management is one consolidated CRUD tool and does not introduce a networking layer.
+- Docker destination management is one consolidated tool (get/create/update/delete) and does not introduce a networking layer. Listing stays in upstream's read-only `list_destinations`.
 - `scheduled_tasks(action="run_once")` keeps its public interface. Current Coolify uses execute-now; only a routing 404 (the route is absent) selects the previous cron fallback. A controller-level 404 is returned as an error rather than being misread as an old server.
 - No dev-environment, runtime, SSH, host-shell, workflow-engine, or other orchestration abstraction was added.
 
@@ -72,3 +72,16 @@ Source changes remain the responsibility of a GitHub MCP or other source-control
 - Eval package typecheck, lint, and formatting: passed
 
 No live Coolify credentials were available in the validation environment, so the native endpoints were not invoked against a user instance. Endpoint behaviour is covered by client and MCP-handler tests, including API failures, parameter validation, execute-now, routing-404 fallback, and the distinction between a missing route and a resource-level 404.
+
+## Re-validation after merging upstream `main` (2026-12-04)
+
+Merged with `main` at `dc3d4bba`. See the ADR-001 addendum for what changed in the design.
+
+- TypeScript build: passed
+- Unit tests: 1066 passed across 20 suites
+- Lint: no errors; no new warnings in the files this branch touches
+- Client/OpenAPI drift: all 139 client routes match the vendored spec
+- Generated chunk drift: all 19 chunks match the vendored spec
+- Tool count: 48, in step across README, `CLAUDE.md`, `package.json`, `manifest.json`, `server.json` and `docs/tools.md`
+- Eval contract: 48-tool roster, schemas, annotations and the token budget (about 9,100 tokens) passed
+- Each new test was checked to fail when the code it covers is broken

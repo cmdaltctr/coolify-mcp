@@ -1,5 +1,6 @@
 {
   "name": "diagnose_app",
+  "title": "Diagnose application",
   "description": "App diagnostics by UUID/name/domain",
   "annotations": {
     "readOnlyHint": true
@@ -14,6 +15,6 @@
     "required": [
       "query"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

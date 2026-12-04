@@ -1,5 +1,6 @@
 {
   "name": "get_database",
+  "title": "Database details",
   "description": "Database details. Credentials (passwords, connection URLs) are masked by default; pass reveal: true when you explicitly need them, e.g. to wire an app to the database.",
   "annotations": {
     "readOnlyHint": true
@@ -17,6 +18,6 @@
     "required": [
       "uuid"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

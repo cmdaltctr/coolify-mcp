@@ -1,5 +1,6 @@
 {
   "name": "restart_project_apps",
+  "title": "Restart project apps",
   "description": "Restart all apps in project",
   "annotations": {
     "destructiveHint": true
@@ -14,6 +15,6 @@
     "required": [
       "project_uuid"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

@@ -1,5 +1,6 @@
 {
   "name": "clone",
+  "title": "Clone resource",
   "description": "Clone an existing application, database, or service into a Coolify destination. Volume data is not copied unless clone_volumes=true. Returns the new UUID and a compact resource projection with next actions.",
   "annotations": {
     "destructiveHint": true
@@ -37,6 +38,6 @@
       "uuid",
       "destination_uuid"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

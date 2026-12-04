@@ -1,6 +1,7 @@
 {
   "name": "shared_env",
-  "description": "Manage inherited Coolify environment variables at team, project, environment, or server scope. This is separate from resource-specific env_vars. Values are masked as '***' unless reveal=true; use key or get with reveal to minimise secret exposure. Upstream has no single-item read route, so get performs a scoped list lookup by env_id.",
+  "title": "Shared env vars",
+  "description": "Manage inherited (shared) Coolify env vars at team, project, environment, or server scope: list/get/create/update/delete. Separate from resource-specific env_vars. Values are masked as '***' by default. reveal=true returns plaintext for one variable only: on list it requires an exact key, or use get with env_id. get looks the env_id up in the scope's list (Coolify has no single-item read route).",
   "annotations": {
     "destructiveHint": true
   },
@@ -44,13 +45,9 @@
         "type": "string"
       },
       "value": {
-        "anyOf": [
-          {
-            "type": "string"
-          },
-          {
-            "type": "null"
-          }
+        "type": [
+          "string",
+          "null"
         ]
       },
       "is_literal": {
@@ -81,6 +78,6 @@
       "scope",
       "action"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

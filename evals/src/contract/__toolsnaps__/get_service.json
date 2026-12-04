@@ -1,5 +1,6 @@
 {
   "name": "get_service",
+  "title": "Service details",
   "description": "Service details. Credentials (compose bodies with resolved passwords, webhook secrets) are masked by default; pass reveal: true when you explicitly need them.",
   "annotations": {
     "readOnlyHint": true
@@ -17,6 +18,6 @@
     "required": [
       "uuid"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }

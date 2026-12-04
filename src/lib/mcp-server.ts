@@ -5,11 +5,18 @@
 
 import { createRequire } from 'module';
 import { randomBytes } from 'node:crypto';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
-import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
-import type { ToolCallback } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { ZodRawShapeCompat } from '@modelcontextprotocol/sdk/server/zod-compat.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/server';
+import type {
+  Transport,
+  ToolAnnotations,
+  ToolCallback,
+  ListResourcesResult,
+  ReadResourceResult,
+  InputRequiredResult,
+  RequestStateCodec,
+  ServerContext,
+} from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import {
   CoolifyClient,
@@ -37,6 +44,8 @@ import type {
   DeploymentEssential,
   DeployTriggerResponse,
   UpdateServiceApplicationRequest,
+  UpdateServiceRequest,
+  VolumeBackupScheduleRequest,
   CloneResource,
   ClonedResourceSummary,
   SharedEnvironmentVariable,
@@ -44,7 +53,49 @@ import type {
   UpdateSharedEnvRequest,
 } from '../types/coolify.js';
 import { DocsSearchEngine } from './docs-search.js';
-import { confirmDestructive, describeBlastRadius, sanitizeForPrompt } from './elicit.js';
+import {
+  confirmDestructive,
+  confirmDestructiveModern,
+  createConfirmationCodec,
+  supportsElicitation,
+  describeBlastRadius,
+  sanitizeForPrompt,
+  type ConfirmationState,
+} from './elicit.js';
+import { auditEnabled, auditedCall, markRefused } from './audit.js';
+import { DEFAULT_INSTANCE_NAME, InstanceRegistry, type InstanceDefinition } from './instances.js';
+import { buildInstructions } from './instructions.js';
+import {
+  estateHealthPrompt,
+  explainFailedDeployPrompt,
+  troubleshootApplicationPrompt,
+  type PromptBuildContext,
+} from './prompts.js';
+
+/**
+ * Database credential fields whose change on `update` is guarded — usernames
+ * as well as passwords, since consumers hold both. The line is drawn at
+ * credentials on purpose: `image`, `public_port` and `limits_*` also disrupt,
+ * but they are the ordinary reasons to call `update` and a dialog on every
+ * one of them would teach humans to click through.
+ */
+const DB_CREDENTIAL_FIELDS = [
+  'postgres_user',
+  'postgres_password',
+  'mysql_user',
+  'mysql_root_password',
+  'mysql_password',
+  'mariadb_user',
+  'mariadb_root_password',
+  'mariadb_password',
+  'mongo_initdb_root_username',
+  'mongo_initdb_root_password',
+  'redis_password',
+  'keydb_password',
+  'clickhouse_admin_user',
+  'clickhouse_admin_password',
+  'dragonfly_password',
+] as const;
 
 const _require = createRequire(import.meta.url);
 export const VERSION: string = _require('../../package.json').version;
@@ -188,6 +239,45 @@ function joinList(parts: string[]): string {
  * site. Only an explicit `false` is treated as "volumes kept", which is both
  * what the spec says and the safe way to be wrong if the spec is lying again.
  */
+/**
+ * Confirmation text for `move` (#299).
+ *
+ * Deliberately *not* written in the register of `deleteResourcePrompt`. The
+ * issue asked for "the destructive/blast-radius framing the delete actions
+ * have", but upstream documents the move as "a purely organizational change —
+ * running containers are not affected", and a prompt that threatens destruction
+ * it cannot cause is the same failure as one that understates: both teach people
+ * to stop reading the dialog.
+ *
+ * The real hazard is delayed and easy to miss, so it is the thing the prompt
+ * leads on: from the next deployment the resource inherits the *target*
+ * environment's shared environment variables. Moving production into staging
+ * looks like nothing at all until someone redeploys.
+ *
+ * It also says the move is reversible, because it is — the same call in the
+ * other direction — and a confirmation that implies otherwise costs the reader
+ * a hesitation they do not need to have.
+ */
+function moveResourcePrompt(
+  kind: 'application' | 'database' | 'service',
+  name: string,
+  uuid: string,
+  targetEnvironmentUuid: string,
+  currentEnvironmentUuid?: string,
+): string {
+  const from = currentEnvironmentUuid
+    ? ` It is currently in environment ${sanitizeForPrompt(currentEnvironmentUuid)}.`
+    : '';
+  return (
+    `Move ${kind} "${sanitizeForPrompt(name)}" (${sanitizeForPrompt(uuid)}) ` +
+    `to environment ${sanitizeForPrompt(targetEnvironmentUuid)}?\n\n` +
+    `Containers are not affected and keep running.${from} From its next deployment ` +
+    `onwards it will use the target environment's shared environment variables ` +
+    `instead of its current ones, so check the target is the environment you mean. ` +
+    `The move is reversible: moving it back is the same operation in the other direction.`
+  );
+}
+
 function deleteResourcePrompt(
   kind: 'application' | 'database' | 'service',
   name: string,
@@ -349,7 +439,14 @@ export function getPagination(
 }
 
 /** Wrap handler with error handling and HATEOAS actions */
-function wrapWithActions<T>(
+/**
+ * Build the `{ data, _actions, _pagination }` envelope.
+ *
+ * Module-level and unfiltered: it does not know which tools a given server
+ * registered. Call it through {@link CoolifyMcpServer.wrapWithActions}, which
+ * drops any suggestion the client cannot act on (#390).
+ */
+function buildActionEnvelope<T>(
   fn: () => Promise<T>,
   getActions?: (result: T) => ResponseAction[],
   getPaginationFn?: (result: T) => ResponsePagination | undefined,
@@ -472,6 +569,8 @@ export const TOOL_ANNOTATIONS = {
   get_version: READ_ONLY,
   // Local constant, no API call — the one tool that touches nothing external.
   get_mcp_version: { readOnlyHint: true, openWorldHint: false },
+  // Fleet mode only (#367): registered when more than one instance is configured.
+  list_instances: READ_ONLY,
   get_infrastructure_overview: READ_ONLY,
   list_servers: READ_ONLY,
   list_applications: READ_ONLY,
@@ -484,6 +583,7 @@ export const TOOL_ANNOTATIONS = {
   get_service: READ_ONLY,
   server_resources: READ_ONLY,
   server_domains: READ_ONLY,
+  list_destinations: READ_ONLY,
   diagnose_app: READ_ONLY,
   diagnose_server: READ_ONLY,
   find_issues: READ_ONLY,
@@ -496,6 +596,7 @@ export const TOOL_ANNOTATIONS = {
   application: DESTRUCTIVE,
   database: DESTRUCTIVE,
   service: DESTRUCTIVE,
+  // Additive, but `clone_volumes: true` can briefly stop the source resource.
   clone: DESTRUCTIVE,
   projects: DESTRUCTIVE,
   environments: DESTRUCTIVE,
@@ -540,9 +641,175 @@ export const TOOL_ANNOTATIONS = {
  */
 export type ToolName = keyof typeof TOOL_ANNOTATIONS;
 
+/**
+ * Human display names, one per tool (#406).
+ *
+ * `title` is the label a client shows a person; `name` is what the model
+ * calls. The MCP spec has carried a top-level `title` since 2025-06-18, and
+ * the Connectors Directory requires one on every submitted tool.
+ *
+ * Typed as `Record<ToolName, string>` rather than `satisfies`, so the compiler
+ * fails on a tool that has no title, the same way {@link TOOL_ANNOTATIONS}
+ * fails on one with no annotations. There is no default to fall back to: a
+ * missing title is a gap in the UI, not a shrug.
+ *
+ * Kept short on purpose. Titles ride `tools/list`, which every session pays
+ * for on connect, and the budget guard in `evals/` counts them.
+ */
+const TOOL_TITLES: Record<ToolName, string> = {
+  application: 'Manage application',
+  application_logs: 'Application logs',
+  bulk_env_update: 'Bulk update env var',
+  clone: 'Clone resource',
+  cloud_tokens: 'Cloud provider tokens',
+  control: 'Start, stop or restart',
+  database: 'Manage database',
+  database_backups: 'Database backups',
+  deploy: 'Deploy',
+  deployment: 'Manage deployment',
+  destinations: 'Manage destinations',
+  diagnose_app: 'Diagnose application',
+  diagnose_server: 'Diagnose server',
+  env_vars: 'Environment variables',
+  environments: 'Manage environments',
+  find_issues: 'Find estate issues',
+  get_application: 'Application details',
+  get_database: 'Database details',
+  get_infrastructure_overview: 'Infrastructure overview',
+  get_mcp_version: 'MCP server version',
+  get_server: 'Server details',
+  get_service: 'Service details',
+  get_version: 'Coolify version',
+  github_apps: 'GitHub Apps',
+  hetzner: 'Hetzner cloud',
+  list_applications: 'List applications',
+  list_databases: 'List databases',
+  list_deployments: 'List deployments',
+  list_destinations: 'List destinations',
+  list_instances: 'List Coolify instances',
+  list_servers: 'List servers',
+  list_services: 'List services',
+  logs: 'Container logs',
+  private_keys: 'SSH private keys',
+  projects: 'Manage projects',
+  redeploy_project: 'Redeploy project',
+  restart_project_apps: 'Restart project apps',
+  scheduled_tasks: 'Scheduled tasks',
+  search_docs: 'Search Coolify docs',
+  server_domains: 'Server domains',
+  server_resources: 'Server resources',
+  service: 'Manage service',
+  shared_env: 'Shared env vars',
+  stop_all_apps: 'Emergency stop all apps',
+  storages: 'Manage storages',
+  system: 'System and API access',
+  tags: 'Manage tags',
+  teams: 'Teams',
+  validate_server: 'Validate server',
+};
+
+/** Tools that exist only when more than one instance is configured (#367). */
+export const FLEET_ONLY_TOOLS: ReadonlySet<ToolName> = new Set<ToolName>(['list_instances']);
+
+/**
+ * The prompt surface (#371). Kept as a named list, not inferred from the
+ * registration calls, so `prompts/list` has a single place to audit the same
+ * way {@link TOOL_ANNOTATIONS} is for tools — and so a test can assert the
+ * registered prompts and this list stay 1:1.
+ */
+export const PROMPT_NAMES = [
+  'troubleshoot_application',
+  'explain_failed_deploy',
+  'estate_health',
+] as const;
+
+export type PromptName = (typeof PROMPT_NAMES)[number];
+
+export interface CoolifyMcpServerOptions {
+  /**
+   * Register only tools annotated read-only (#303). The mutating tools do not
+   * exist on the instance at all, rather than existing and refusing.
+   */
+  readonly?: boolean;
+  /**
+   * Destructive operations refuse instead of falling back to parameter-only
+   * confirmation when the client cannot be asked via elicitation (#303).
+   * HTTP mode sets this; stdio keeps the progressive-enhancement default.
+   */
+  requireElicitation?: boolean;
+  /**
+   * Default for the audit log (#370) when `COOLIFY_MCP_AUDIT` says nothing.
+   * HTTP mode passes true; stdio leaves it off, because a local single-user
+   * pipe writing a line per call is noise for most people.
+   */
+  auditByDefault?: boolean;
+}
+
+/**
+ * The per-tool `instance` argument, present only in fleet mode. One word of
+ * description on purpose: 45 copies of it ride on every tools/list, and the
+ * semantics live once, in `list_instances`.
+ */
+const INSTANCE_ARG = z.string().optional().describe('Instance name');
+
 export class CoolifyMcpServer extends McpServer {
-  private readonly client: CoolifyClient;
+  private readonly registry: InstanceRegistry;
+  /**
+   * One CoolifyClient per instance is load-bearing, not a style choice (#367):
+   * the GET/POST legacy-fallback cache, the version cache and the sanitizer
+   * all live at client scope, and prod on 4.1.2 next to staging on 4.3 need
+   * different cached answers for the same endpoint.
+   */
+  private readonly clients = new Map<string, CoolifyClient>();
+  /**
+   * The instance a tool call is executing against, established per call in
+   * {@link defineTool}. Request-scoped context rather than a swapped field so
+   * concurrent calls against different instances cannot cross — AsyncLocalStorage
+   * follows the call through every await, promise and timer.
+   */
+  private readonly instanceContext = new AsyncLocalStorage<InstanceDefinition>();
+  /**
+   * The context of the tool call in hand.
+   *
+   * `guardDestructive` needs the era, the echoed `inputResponses` and the
+   * verified `requestState`, and it is reached from 21 handlers that would
+   * otherwise all have to thread a parameter they never look at. Same
+   * async-local mechanism as {@link instanceContext} rather than a field on
+   * `this`, because concurrent tool calls on one server would race on a field.
+   */
+  private readonly callContext = new AsyncLocalStorage<ServerContext>();
+  /** Seals the confirmation state that round-trips through the client (#341). */
+  private readonly requestState: RequestStateCodec<ConfirmationState>;
+  private readonly serverOptions: CoolifyMcpServerOptions;
+  /** Resolved once at construction: env overrides the transport's default (#370). */
+  private readonly auditing: boolean;
+  /**
+   * The tools that actually got registered on this instance. Read-only mode
+   * (#303) drops every mutating tool and fleet mode adds one, so "which tools
+   * exist" is a per-instance fact — and the prompts (#371) describe workflows
+   * in terms of those tools. Recording it as `defineTool` runs makes the
+   * prompt layer's "name only tools that exist" rule structural rather than a
+   * list somebody has to remember to update.
+   */
+  private readonly registeredTools = new Set<ToolName>();
+  /** Prompts that survived the `requires` check — see {@link definePrompt}. */
+  private readonly registeredPrompts = new Set<PromptName>();
   private readonly docsSearch: DocsSearchEngine = new DocsSearchEngine();
+
+  /** The client for the instance the current tool call targets (default outside any call). */
+  private get client(): CoolifyClient {
+    return this.clientFor(this.currentInstance);
+  }
+
+  private get currentInstance(): InstanceDefinition {
+    return this.instanceContext.getStore() ?? this.registry.default;
+  }
+
+  private clientFor(instance: InstanceDefinition): CoolifyClient {
+    const client = this.clients.get(instance.name);
+    if (!client) throw new Error(`No client for instance "${instance.name}"`);
+    return client;
+  }
 
   /**
    * Register a tool, attaching its annotations from {@link TOOL_ANNOTATIONS}.
@@ -553,11 +820,11 @@ export class CoolifyMcpServer extends McpServer {
    * throwing when someone runs the server; the runtime throw remains as a
    * backstop for dynamic callers.
    */
-  private defineTool<Args extends ZodRawShapeCompat>(
+  private defineTool<Args extends z.ZodRawShape>(
     name: ToolName,
     description: string,
     inputSchema: Args,
-    cb: ToolCallback<Args>,
+    cb: ToolCallback<z.ZodObject<Args>>,
   ): void {
     const annotations = TOOL_ANNOTATIONS[name];
     if (!annotations) {
@@ -565,7 +832,116 @@ export class CoolifyMcpServer extends McpServer {
         `Tool "${name}" has no entry in TOOL_ANNOTATIONS. Add one — clients use these hints to decide whether a call needs confirmation.`,
       );
     }
-    this.registerTool(name, { description, inputSchema, annotations }, cb);
+    // Read-only mode (#303): anything not annotated read-only is simply never
+    // registered, so a remote observability surface cannot mutate even if a
+    // token leaks — the tools do not exist on this server instance.
+    if (this.serverOptions.readonly && (annotations as ToolAnnotations).readOnlyHint !== true) {
+      return;
+    }
+    // Call sites keep the raw-shape ergonomics; the z.object wrap happens here
+    // because SDK v2 deprecates the raw-shape registerTool overload and this
+    // is the one place all 45 registrations pass through.
+    //
+    // Fleet mode (#367) adds the optional `instance` argument here, once for
+    // every tool — and only when there is more than one instance to choose
+    // between, so single-instance configs pay nothing on tools/list.
+    // Fleet-only tools (list_instances) are about the fleet, not an instance
+    // of it: no `instance` argument, so a wrong name can never break the one
+    // tool whose job is to correct wrong names.
+    const takesInstance = this.registry.isFleet && !FLEET_ONLY_TOOLS.has(name);
+    const shape = takesInstance ? { ...inputSchema, instance: INSTANCE_ARG } : inputSchema;
+    const scoped: ToolCallback<z.ZodObject<Args>> = (args, extra) => {
+      if (!takesInstance) return cb(args, extra);
+      // `instance` is routing, not payload. Several handlers rest-spread their
+      // args straight into a Coolify request body (application update,
+      // database, github_apps, database_backups), and upstream 422s on
+      // unknown fields — so it is stripped here, once, before any handler
+      // sees it, rather than trusted to every future `...rest`.
+      const { instance: requested, ...forwarded } = args as { instance?: string };
+      let instance: InstanceDefinition;
+      try {
+        instance = this.registry.get(requested);
+      } catch (error) {
+        markRefused('validation');
+        return {
+          content: [
+            {
+              type: 'text' as const,
+              text: `Error: ${error instanceof Error ? error.message : String(error)}`,
+            },
+          ],
+        };
+      }
+      return this.instanceContext.run(instance, () => cb(forwarded as typeof args, extra));
+    };
+    // Audit wraps the OUTERMOST callback so the line covers instance routing
+    // too: an unknown instance name is a refusal like any other, and a record
+    // that only starts once routing succeeded would be missing exactly the
+    // calls somebody is most likely to be looking for.
+    const audited: ToolCallback<z.ZodObject<Args>> = !this.auditing
+      ? scoped
+      : (args, extra) =>
+          auditedCall(
+            {
+              tool: name,
+              args,
+              instance: this.registry.isFleet
+                ? ((args as { instance?: string }).instance ?? this.registry.default.name)
+                : undefined,
+              // `http.authInfo`, not `authInfo`: the SDK hangs the validated
+              // token off the HTTP sub-context. Read from the wrong path this
+              // is silently always `undefined`, which is how every audit line
+              // this server has written in HTTP mode has been missing its
+              // `client_id` — the field looked implemented and never was.
+              clientId: extra.http?.authInfo?.clientId,
+            },
+            () => scoped(args, extra),
+          ) as ReturnType<ToolCallback<z.ZodObject<Args>>>;
+
+    // Outermost, so everything below it — audit, instance routing, the
+    // handler, and the destructive guard the handler calls — can reach the
+    // context of the call in hand without 21 handlers threading a parameter.
+    const contextual: ToolCallback<z.ZodObject<Args>> = (args, extra) =>
+      this.callContext.run(extra, () => audited(args, extra));
+
+    this.registeredTools.add(name);
+    this.registerTool(
+      name,
+      { title: TOOL_TITLES[name], description, inputSchema: z.object(shape), annotations },
+      contextual as unknown as ToolCallback<z.ZodObject<typeof shape>>,
+    );
+  }
+
+  /**
+   * {@link buildActionEnvelope}, with `_actions` filtered to tools this server
+   * actually registered (#390).
+   *
+   * `_actions` is a next-step affordance: the model reads it and calls what it
+   * names. Read-only mode (#303) does not register mutating tools, but the
+   * action builders are static lists — so a read-only server was suggesting
+   * `control` and `deployment` calls that do not exist on it. The server
+   * `instructions` (#339) point the model at `_actions` explicitly, which makes
+   * a dead-end suggestion worse than it was before: the model is now told to
+   * trust this list.
+   *
+   * Filtered here, once, rather than at the nine call sites, so a future action
+   * builder cannot reintroduce the bug by forgetting.
+   */
+  private wrapWithActions<T>(
+    fn: () => Promise<T>,
+    getActions?: (result: T) => ResponseAction[],
+    getPaginationFn?: (result: T) => ResponsePagination | undefined,
+  ): Promise<{ content: Array<{ type: 'text'; text: string }> }> {
+    return buildActionEnvelope(
+      fn,
+      getActions && ((result: T) => this.availableActions(getActions(result))),
+      getPaginationFn,
+    );
+  }
+
+  /** Drop suggested actions naming a tool this server did not register. */
+  private availableActions(actions: ResponseAction[]): ResponseAction[] {
+    return actions.filter((action) => this.registeredTools.has(action.tool as ToolName));
   }
 
   /**
@@ -597,18 +973,99 @@ export class CoolifyMcpServer extends McpServer {
     label: string,
     summarize: () => string | null | Promise<string | null>,
     operation: () => Promise<T>,
-  ): Promise<{ content: Array<{ type: 'text'; text: string }> }> {
-    const outcome = await confirmDestructive(this.server, label, summarize, signal);
+  ): Promise<{ content: Array<{ type: 'text'; text: string }> } | InputRequiredResult> {
+    // Fleet mode (#367): every confirmation names the instance. Cross-instance
+    // fat-fingering is the failure mode a second instance invents, and the
+    // prompt is where it gets caught — "Delete api-server on prod?".
+    const instance = this.currentInstance;
+    const scopedLabel = this.registry.isFleet ? `${label} on instance "${instance.name}"` : label;
+    const scopedSummarize = this.registry.isFleet
+      ? async (): Promise<string | null> => {
+          const summary = await summarize();
+          return summary === null ? null : `Instance: ${instance.name}\n${summary}`;
+        }
+      : summarize;
+    // Protocol revision 2026-07-28 removed server-initiated requests during a
+    // call, so `elicitInput` throws there and the confirmation has to be a
+    // two-round-trip exchange instead (#341). Both eras are live in the wild —
+    // claude.ai is on the new one, other clients are not — so this branches on
+    // the era of the call in hand rather than on a build-time switch.
+    // How to tell the eras apart from inside a handler: the 2026-07-28 wire
+    // requires a per-request `_meta` envelope on every request, and the
+    // protocol layer lifts it onto `ctx.mcpReq.envelope`. A 2025-era request
+    // has none, and a request that claims the envelope and malforms it is
+    // rejected by the SDK before any handler runs — so presence is a decision,
+    // not a guess.
+    const ctx = this.callContext.getStore();
+    if (ctx?.mcpReq.envelope !== undefined) {
+      const confirmation = await confirmDestructiveModern(
+        ctx,
+        scopedLabel,
+        scopedSummarize,
+        (payload, mintCtx) => this.requestState.mint(payload, mintCtx),
+        // Same gate as the 2025 path, and the same escape hatch: an
+        // internet-facing server that cannot ask must refuse, not proceed.
+        supportsElicitation(this.server),
+      );
+      if (confirmation.status === 'ask') return confirmation.result;
+      if (confirmation.status === 'refused') {
+        markRefused(confirmation.reason);
+        return { content: [{ type: 'text' as const, text: confirmation.message }] };
+      }
+      return wrap(operation);
+    }
+
+    const outcome = await confirmDestructive(this.server, scopedLabel, scopedSummarize, signal, {
+      requireHuman: this.serverOptions.requireElicitation,
+    });
     if (!outcome.approved) {
+      // The branch that knows why says why (#408). This used to read the
+      // category back out of the prose, which classified every timeout and
+      // transport failure as a human decline.
+      markRefused(outcome.reason);
       return { content: [{ type: 'text' as const, text: outcome.message }] };
     }
     return wrap(operation);
   }
 
-  constructor(config: CoolifyConfig) {
-    super({ name: 'coolify', version: VERSION });
-    this.client = new CoolifyClient(config);
+  constructor(config: CoolifyConfig | InstanceRegistry, options?: CoolifyMcpServerOptions) {
+    const registry =
+      config instanceof InstanceRegistry
+        ? config
+        : new InstanceRegistry([{ name: DEFAULT_INSTANCE_NAME, ...config }]);
+    // Built before `super` because the verifier has to be handed to the SDK in
+    // the same options object: the seam runs `verify` on an echoed
+    // `requestState` BEFORE the handler is entered, so a forged or expired one
+    // never reaches a guarded operation at all.
+    const requestState = createConfirmationCodec({
+      announceGeneratedKey: options?.requireElicitation === true,
+    });
+    // `instructions` rides `initialize`, not `tools/list`, so shaping it by
+    // mode costs the single-instance tool list nothing (#339).
+    super(
+      { name: 'coolify', version: VERSION },
+      {
+        instructions: buildInstructions({
+          fleet: registry.isFleet,
+          defaultInstance: registry.default.name,
+          readonly: options?.readonly === true,
+          requireElicitation: options?.requireElicitation === true,
+        }),
+        requestState: { verify: (state, ctx) => requestState.verify(state, ctx) },
+      },
+    );
+    this.requestState = requestState;
+    this.registry = registry;
+    for (const instance of this.registry.all) {
+      this.clients.set(instance.name, new CoolifyClient(instance));
+    }
+    this.serverOptions = options ?? {};
+    this.auditing = auditEnabled(options?.auditByDefault === true);
     this.registerTools();
+    // Order matters: prompts describe workflows in terms of the tools that
+    // actually registered above, and `definePrompt` reads that set.
+    this.registerPrompts();
+    this.registerResources();
   }
 
   async connect(transport: Transport): Promise<void> {
@@ -709,6 +1166,374 @@ export class CoolifyMcpServer extends McpServer {
     return result;
   }
 
+  /**
+   * The estate snapshot behind both `get_infrastructure_overview` and the
+   * `coolify://overview` resource (#371). One implementation on purpose: a
+   * resource that answered differently from the tool of the same name would be
+   * a second source of truth, and the reason to expose it as a resource at all
+   * is that it is the same answer in a form a client can attach.
+   *
+   * `allSettled` rather than `all` because a partial estate view beats none:
+   * one 403 on services (a token scoped to part of the estate) should not blank
+   * the servers and applications the caller can see. Failures come back under
+   * `errors` so the gap is visible rather than silently read as zero.
+   */
+  private async infrastructureOverview(): Promise<{
+    summary: Record<string, number>;
+    servers: ServerSummary[];
+    projects: ProjectSummary[];
+    applications: ApplicationSummary[];
+    databases: DatabaseSummary[];
+    services: ServiceSummary[];
+    errors?: string[];
+  }> {
+    const results = await Promise.allSettled([
+      this.client.listServers({ summary: true }),
+      this.client.listProjects({ summary: true }),
+      this.client.listApplications({ summary: true }),
+      this.client.listDatabases({ summary: true }),
+      this.client.listServices({ summary: true }),
+    ]);
+    const extract = <T>(r: PromiseSettledResult<T>): T | [] =>
+      r.status === 'fulfilled' ? r.value : [];
+    const [servers, projects, applications, databases, services] = [
+      extract(results[0]) as ServerSummary[],
+      extract(results[1]) as ProjectSummary[],
+      extract(results[2]) as ApplicationSummary[],
+      extract(results[3]) as DatabaseSummary[],
+      extract(results[4]) as ServiceSummary[],
+    ];
+    const errors = results
+      .map((r, i) =>
+        r.status === 'rejected'
+          ? `${['servers', 'projects', 'applications', 'databases', 'services'][i]}: ${r.reason}`
+          : null,
+      )
+      .filter((entry): entry is string => entry !== null);
+    return {
+      summary: {
+        servers: servers.length,
+        projects: projects.length,
+        applications: applications.length,
+        databases: databases.length,
+        services: services.length,
+      },
+      servers,
+      projects,
+      applications,
+      databases,
+      services,
+      ...(errors.length > 0 && { errors }),
+    };
+  }
+
+  // ===========================================================================
+  // Prompts (#371)
+  // ===========================================================================
+
+  /**
+   * Register a prompt, but only if this server has the tools its workflow needs.
+   *
+   * `requires` is the load-bearing part. Read-only mode (#303) drops every
+   * mutating tool, and two of the reads a workflow needs — `env_vars` list and
+   * `deployment` get — ride destructive tools because of consolidation. A
+   * prompt that walked a model to a tool which is not registered would be
+   * worse than no prompt: the human clicks a slash command and the model
+   * flails. So a prompt whose workflow cannot run does not appear in
+   * `prompts/list` at all, the same bargain `defineTool` makes.
+   *
+   * Steps that are merely *nice to have* are not listed in `requires`; the
+   * builder asks `ctx.has()` and drops those individually.
+   *
+   * Fleet mode adds the same optional `instance` argument the tools take. It
+   * is not routing here — a prompt makes no API call — it selects which name
+   * gets written into the sentences and into the tool calls the text asks for,
+   * which is the only way those downstream calls reach the chosen instance.
+   */
+  private definePrompt(
+    name: PromptName,
+    config: { title: string; description: string; requires: readonly ToolName[] },
+    argsSchema: z.ZodRawShape,
+    build: (args: Record<string, string | undefined>, ctx: PromptBuildContext) => string,
+  ): void {
+    if (config.requires.some((tool) => !this.registeredTools.has(tool))) return;
+    this.registeredPrompts.add(name);
+    const shape = this.registry.isFleet ? { ...argsSchema, instance: INSTANCE_ARG } : argsSchema;
+    this.registerPrompt(
+      name,
+      {
+        title: config.title,
+        description: config.description,
+        argsSchema: z.object(shape),
+      },
+      ((args: Record<string, string | undefined>) => {
+        // An unknown instance throws rather than returning prose. `prompts/get`
+        // has no error channel inside the result, and a client renders a thrown
+        // error next to the slash command the human just ran — which is where
+        // "Unknown instance "prd". Configured instances: prod, staging" belongs.
+        const instance = this.registry.isFleet ? this.registry.get(args.instance) : null;
+        const ctx: PromptBuildContext = {
+          has: (tool) => this.registeredTools.has(tool),
+          instance: instance === null ? null : instance.name,
+          otherInstances:
+            instance === null ? [] : this.registry.names.filter((other) => other !== instance.name),
+        };
+        return {
+          messages: [
+            { role: 'user' as const, content: { type: 'text' as const, text: build(args, ctx) } },
+          ],
+        };
+      }) as never,
+    );
+  }
+
+  /** Configured instance names matching what has been typed so far. */
+  private completeInstance(value: string): string[] {
+    return this.registry.names.filter((name) => name.startsWith(value));
+  }
+
+  private registerPrompts(): void {
+    this.definePrompt(
+      'troubleshoot_application',
+      {
+        title: 'Troubleshoot an application',
+        description:
+          'Diagnose an application that is down, unhealthy or behaving oddly: status and log tail first, then configuration, ending in a most-likely cause and the smallest fix.',
+        // `logs` is the only unconditional way to see container output, and
+        // `diagnose_app` is the one call that opens the workflow. Without
+        // either there is no troubleshooting to guide.
+        requires: ['diagnose_app', 'logs'],
+      },
+      { query: z.string().describe('Application name, UUID or domain') },
+      (args, ctx) => troubleshootApplicationPrompt(args.query ?? '', ctx),
+    );
+
+    this.definePrompt(
+      'explain_failed_deploy',
+      {
+        title: 'Explain a failed deployment',
+        description:
+          'Read a failed deployment’s build log and say which stage broke, quoting the evidence and naming the fix.',
+        // The deployment build log is reachable only through `deployment`
+        // (get), which is destructive-annotated because of its cancel action.
+        // On a read-only server this prompt therefore does not exist — the
+        // honest outcome, rather than a workflow with its middle removed.
+        requires: ['deployment'],
+      },
+      { deployment_uuid: z.string().describe('UUID of the failed deployment') },
+      (args, ctx) => explainFailedDeployPrompt(args.deployment_uuid ?? '', ctx),
+    );
+
+    this.definePrompt(
+      'estate_health',
+      {
+        title: 'Estate health check',
+        description:
+          'A morning check of the whole Coolify estate: known issues plus a status sweep across servers, projects, applications, databases and services, worst first.',
+        requires: ['find_issues', 'get_infrastructure_overview'],
+      },
+      {},
+      (_args, ctx) => estateHealthPrompt(ctx),
+    );
+
+    // Boot-time roster check, mirroring what `defineTool` does with
+    // TOOL_ANNOTATIONS. Adding a prompt and forgetting {@link PROMPT_NAMES}
+    // should fail on the first run rather than as a snapshot diff nobody
+    // reads. Only a full server must carry every prompt: read-only mode drops
+    // any whose tools are gone, which is the design and not a defect.
+    const unknown = [...this.registeredPrompts].filter(
+      (name) => !(PROMPT_NAMES as readonly string[]).includes(name),
+    );
+    if (unknown.length > 0) {
+      throw new Error(`Prompt(s) missing from PROMPT_NAMES: ${unknown.join(', ')}`);
+    }
+    if (!this.serverOptions.readonly) {
+      const absent = PROMPT_NAMES.filter((name) => !this.registeredPrompts.has(name));
+      if (absent.length > 0) {
+        throw new Error(`PROMPT_NAMES lists prompt(s) that never registered: ${absent.join(', ')}`);
+      }
+    }
+  }
+
+  // ===========================================================================
+  // Resources (#371)
+  // ===========================================================================
+
+  /**
+   * Resources are reads that a client can attach, and nothing else.
+   *
+   * Two properties make them safe to expose without new gating. First, every
+   * read goes through `CoolifyClient`, so the central sanitizer masks
+   * credentials on the way out exactly as it does for a tool response — a
+   * resource read can never be a masking bypass. Second, there is deliberately
+   * no `reveal` in any URI: `get_application` takes `reveal: true` because a
+   * caller can be asked to justify it in the moment, whereas a resource URI is
+   * a durable handle a client may re-read, cache or paste, which is the last
+   * place to put an opt-in to plaintext secrets.
+   *
+   * URI shape mirrors the tools' fleet bargain: `coolify://overview` with one
+   * instance configured, `coolify://<instance>/overview` with several. Single
+   * -instance users never see a segment naming a concept they do not have, and
+   * fleet users cannot read prod's overview while believing it is staging's.
+   */
+  private registerResources(): void {
+    const fleet = this.registry.isFleet;
+    const json = (uri: URL, value: unknown): ReadResourceResult => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: 'application/json',
+          text: JSON.stringify(value, null, 2),
+        },
+      ],
+    });
+    // Resource reads happen outside any tool call, so nothing has established
+    // the AsyncLocalStorage context `this.client` reads. Run the body inside it
+    // rather than reaching for `clientFor` directly, so a resource and a tool
+    // targeting the same instance take the identical path to the identical
+    // client (and its version + fallback caches).
+    const onInstance = <T>(name: string | undefined, body: () => Promise<T>): Promise<T> => {
+      // An empty capture must not fall through to the default instance.
+      // `registry.get('')` returns the default exactly as `get(undefined)`
+      // does, so without this a URI that matched the template while capturing
+      // nothing would serve the default instance's data under a URI naming no
+      // instance — the precise cross-instance read this whole scheme exists to
+      // prevent. Whether the SDK's UriTemplate can produce that today is an
+      // implementation detail to not depend on.
+      if (fleet && !name) throw new Error('Resource URI is missing its instance segment');
+      return this.instanceContext.run(this.registry.get(name), body);
+    };
+    const first = (value: string | string[] | undefined): string =>
+      Array.isArray(value) ? (value[0] ?? '') : (value ?? '');
+    /** An empty `{uuid}` would reach `GET /applications/`, which Laravel routes
+     * to the index — returning every application under a URI claiming one. */
+    const requireUuid = (value: string | string[] | undefined): string => {
+      const uuid = first(value);
+      if (!uuid) throw new Error('Resource URI is missing its application uuid');
+      return uuid;
+    };
+
+    const overviewDescription =
+      'Counts and current status for every server, project, application, database and service. The same snapshot `get_infrastructure_overview` returns.';
+
+    if (fleet) {
+      this.registerResource(
+        'overview',
+        new ResourceTemplate('coolify://{instance}/overview', {
+          // `{instance}` is a closed set the server already knows, and
+          // completion is what makes a template usable in a client rather than
+          // something you have to know the shape of.
+          complete: { instance: (value) => this.completeInstance(value) },
+          // Enumerating instances costs no API call, so every instance shows up
+          // as a concrete entry in resources/list rather than a bare template
+          // the human has to know how to fill in.
+          list: (): ListResourcesResult => ({
+            resources: this.registry.all.map((instance) => ({
+              uri: `coolify://${instance.name}/overview`,
+              name: `${instance.name} overview`,
+              title: `${instance.name} overview`,
+              description: `Every resource on the "${instance.name}" instance.`,
+              mimeType: 'application/json',
+            })),
+          }),
+        }),
+        {
+          title: 'Infrastructure overview',
+          description: overviewDescription,
+          mimeType: 'application/json',
+        },
+        (uri, variables) =>
+          onInstance(first(variables.instance), async () =>
+            json(uri, await this.infrastructureOverview()),
+          ),
+      );
+    } else {
+      this.registerResource(
+        'overview',
+        'coolify://overview',
+        {
+          title: 'Infrastructure overview',
+          description: overviewDescription,
+          mimeType: 'application/json',
+        },
+        async (uri) => json(uri, await this.infrastructureOverview()),
+      );
+    }
+
+    /**
+     * Every application, as attachable resource entries.
+     *
+     * A template with no `list` is close to invisible in real clients, and
+     * discoverability is the whole reason to ship resources — so this makes
+     * the one summary call per instance that `list_applications` makes. It
+     * degrades to "the instances that answered" rather than failing the whole
+     * listing: a fleet where staging is unreachable should still offer prod's
+     * applications, and resources/list is a discovery surface, not a health
+     * check.
+     *
+     * Known cost, deliberately unpaid for now (#393): this runs on every
+     * `resources/list`, uncached, one call per instance. On a large estate that
+     * is the whole summary payload built and discarded per listing, and a fleet
+     * with one instance down makes every listing wait out that instance's
+     * timeout before the others can return — slow as well as incomplete. A
+     * short TTL cache would fix the second call onwards but not the first, and
+     * it buys staleness on a surface whose entire job is to be current, so it
+     * wants measuring before it is built rather than guessing here.
+     */
+    const listApplications = async (): Promise<ListResourcesResult> => {
+      const perInstance = await Promise.allSettled(
+        this.registry.all.map(async (instance) => {
+          const apps = await this.clientFor(instance).listApplications({ summary: true });
+          return apps.map((app) => ({
+            uri: fleet
+              ? `coolify://${instance.name}/application/${app.uuid}`
+              : `coolify://application/${app.uuid}`,
+            name: fleet ? `${app.name} (${instance.name})` : app.name,
+            // `title` is the display name and takes precedence over `name` in
+            // clients that implement it, so it has to be per-entry too. Left to
+            // the template's metadata every application on the estate renders
+            // as the identical row "Application detail", which defeats the only
+            // reason to make these API calls at all.
+            title: fleet ? `${app.name} (${instance.name})` : app.name,
+            // Entry metadata overrides the template's, which is what keeps this
+            // listing affordable: the template description is ~130 chars of
+            // prose that would otherwise repeat on every application on the
+            // estate. Status and domain are both shorter and far more useful
+            // to whoever is picking one off a list.
+            description: [app.status, app.fqdn].filter(Boolean).join(' — ') || undefined,
+            mimeType: 'application/json',
+          }));
+        }),
+      );
+      return {
+        resources: perInstance.flatMap((result) =>
+          result.status === 'fulfilled' ? result.value : [],
+        ),
+      };
+    };
+
+    this.registerResource(
+      'application',
+      new ResourceTemplate(
+        fleet ? 'coolify://{instance}/application/{uuid}' : 'coolify://application/{uuid}',
+        {
+          list: listApplications,
+          ...(fleet && { complete: { instance: (value: string) => this.completeInstance(value) } }),
+        },
+      ),
+      {
+        title: 'Application detail',
+        description:
+          'Full configuration and status for one application. Credentials are masked, as they are on `get_application` without `reveal`.',
+        mimeType: 'application/json',
+      },
+      (uri, variables) =>
+        onInstance(fleet ? first(variables.instance) : undefined, async () =>
+          json(uri, await this.client.getApplication(requireUuid(variables.uuid))),
+        ),
+    );
+  }
+
   private registerTools(): void {
     // =========================================================================
     // Meta (2 tools)
@@ -726,6 +1551,34 @@ export class CoolifyMcpServer extends McpServer {
       ],
     }));
 
+    // Fleet mode only (#367). This is where the `instance` argument's
+    // semantics are documented, once, rather than 45 times.
+    if (this.registry.isFleet) {
+      this.defineTool(
+        'list_instances',
+        "The configured Coolify instances. Every tool takes an optional `instance` (one of these names); omitted means the default. Reports each instance's live Coolify version, or the error reaching it. Tokens are never shown.",
+        {},
+        async () =>
+          wrap(async () =>
+            Promise.all(
+              this.registry.all.map(async (instance) => {
+                const base = {
+                  name: instance.name,
+                  url: instance.baseUrl,
+                  default: instance.name === this.registry.default.name,
+                };
+                try {
+                  const { version } = await this.clientFor(instance).getVersion();
+                  return { ...base, version };
+                } catch (error) {
+                  return { ...base, error: error instanceof Error ? error.message : String(error) };
+                }
+              }),
+            ),
+          ),
+      );
+    }
+
     // =========================================================================
     // Infrastructure Overview (1 tool)
     // =========================================================================
@@ -733,47 +1586,7 @@ export class CoolifyMcpServer extends McpServer {
       'get_infrastructure_overview',
       'Overview of all resources with counts',
       {},
-      async () =>
-        wrap(async () => {
-          const results = await Promise.allSettled([
-            this.client.listServers({ summary: true }),
-            this.client.listProjects({ summary: true }),
-            this.client.listApplications({ summary: true }),
-            this.client.listDatabases({ summary: true }),
-            this.client.listServices({ summary: true }),
-          ]);
-          const extract = <T>(r: PromiseSettledResult<T>): T | [] =>
-            r.status === 'fulfilled' ? r.value : [];
-          const [servers, projects, applications, databases, services] = [
-            extract(results[0]) as ServerSummary[],
-            extract(results[1]) as ProjectSummary[],
-            extract(results[2]) as ApplicationSummary[],
-            extract(results[3]) as DatabaseSummary[],
-            extract(results[4]) as ServiceSummary[],
-          ];
-          const errors = results
-            .map((r, i) =>
-              r.status === 'rejected'
-                ? `${['servers', 'projects', 'applications', 'databases', 'services'][i]}: ${r.reason}`
-                : null,
-            )
-            .filter(Boolean);
-          return {
-            summary: {
-              servers: servers.length,
-              projects: projects.length,
-              applications: applications.length,
-              databases: databases.length,
-              services: services.length,
-            },
-            servers,
-            projects,
-            applications,
-            databases,
-            services,
-            ...(errors.length > 0 && { errors }),
-          };
-        }),
+      async () => wrap(() => this.infrastructureOverview()),
     );
 
     // =========================================================================
@@ -853,6 +1666,18 @@ export class CoolifyMcpServer extends McpServer {
     );
 
     this.defineTool(
+      'list_destinations',
+      'List Docker network destinations (Coolify v4.2+). A server with more than one destination requires `destination_uuid` on application/database/service create; this is where to find it.',
+      {
+        server_uuid: z
+          .string()
+          .optional()
+          .describe('Limit to one server. Omit for every destination the team can see.'),
+      },
+      async ({ server_uuid }) => wrap(() => this.client.listDestinations(server_uuid)),
+    );
+
+    this.defineTool(
       'validate_server',
       'Validate server connection',
       { uuid: z.string() },
@@ -860,13 +1685,14 @@ export class CoolifyMcpServer extends McpServer {
     );
 
     // =========================================================================
-    // Docker Destinations (1 tool - consolidated CRUD)
+    // Docker Destinations (writes). Listing stays in the read-only
+    // `list_destinations` above, so read-only mode (#303) keeps it.
     // =========================================================================
     this.defineTool(
       'destinations',
-      'Manage Coolify Docker network destinations: list/get/create/update/delete. list may be narrowed to one server; create is always server-scoped. This is destination placement support, not a generic networking subsystem.',
+      'Manage Docker network destinations (Coolify v4.2+): get/create/update/delete. To list them use `list_destinations`. create needs server_uuid and network; update can only rename (Coolify does not allow changing the network). Coolify refuses to delete a destination that still has resources on it (409).',
       {
-        action: z.enum(['list', 'get', 'create', 'update', 'delete']),
+        action: z.enum(['get', 'create', 'update', 'delete']),
         uuid: z.string().optional(),
         server_uuid: z.string().optional(),
         name: z.string().max(255).optional(),
@@ -882,8 +1708,6 @@ export class CoolifyMcpServer extends McpServer {
       },
       async ({ action, uuid, server_uuid, name, network, type }) => {
         switch (action) {
-          case 'list':
-            return wrap(() => this.client.listDestinations(server_uuid));
           case 'get':
             if (!uuid)
               return { content: [{ type: 'text' as const, text: 'Error: uuid required' }] };
@@ -894,9 +1718,9 @@ export class CoolifyMcpServer extends McpServer {
                 content: [{ type: 'text' as const, text: 'Error: server_uuid, network required' }],
               };
             }
-            return wrapWithActions(
+            return this.wrapWithActions(
               () => this.client.createDestination(server_uuid, { name, network, type }),
-              (result) => [
+              (result): ResponseAction[] => [
                 { tool: 'destinations', args: { action: 'get', uuid: result.uuid }, hint: 'View' },
               ],
             );
@@ -949,7 +1773,7 @@ export class CoolifyMcpServer extends McpServer {
             if (!uuid)
               return { content: [{ type: 'text' as const, text: 'Error: uuid required' }] };
             return this.guardDestructive(
-              extra.signal,
+              extra.mcpReq.signal,
               `Delete a Coolify project and everything in it.`,
               // The label says "and everything in it" but the message is what
               // the human actually reads, so it has to carry the same weight.
@@ -998,17 +1822,28 @@ export class CoolifyMcpServer extends McpServer {
     // =========================================================================
     this.defineTool(
       'environments',
-      'Manage environments: list/get/create/delete (get includes dragonfly/keydb/clickhouse DBs missing from API; when the project has exactly one environment, get may omit name)',
+      'Manage environments: list/get/create/delete/verify_app (get includes dragonfly/keydb/clickhouse DBs missing from API; when the project has exactly one environment, get may omit name; verify_app proves application_uuid is bound to environment `name` of project_uuid using only exact endpoints, a pre-mutation guard)',
       {
-        action: z.enum(['list', 'get', 'create', 'delete']),
+        action: z.enum(['list', 'get', 'create', 'delete', 'verify_app']),
         project_uuid: z.string(),
         name: z.string().optional(),
         description: z.string().optional(),
+        application_uuid: z.string().optional(),
       },
-      async ({ action, project_uuid, name, description }, extra) => {
+      async ({ action, project_uuid, name, description, application_uuid }, extra) => {
         switch (action) {
           case 'list':
             return wrap(() => this.client.listProjectEnvironments(project_uuid));
+          case 'verify_app':
+            if (!name || !application_uuid)
+              return {
+                content: [
+                  { type: 'text' as const, text: 'Error: name and application_uuid required' },
+                ],
+              };
+            return wrap(() =>
+              this.client.verifyApplicationEnvironment(application_uuid, project_uuid, name),
+            );
           case 'get':
             // The schema has always marked name optional here, but the handler
             // rejected without it (#336). Default to the sole environment when
@@ -1039,7 +1874,7 @@ export class CoolifyMcpServer extends McpServer {
             if (!name)
               return { content: [{ type: 'text' as const, text: 'Error: name required' }] };
             return this.guardDestructive(
-              extra.signal,
+              extra.mcpReq.signal,
               `Delete an environment from a Coolify project.`,
               // Says that Coolify refuses a non-empty environment (documented
               // 400, `Environment has resources, so it cannot be deleted.`)
@@ -1059,14 +1894,14 @@ export class CoolifyMcpServer extends McpServer {
     );
 
     // =========================================================================
-    // Applications (4 tools)
+    // Applications (5 tools)
     // =========================================================================
     this.defineTool(
       'list_applications',
       'List apps (summary)',
       { page: z.number().optional(), per_page: z.number().optional() },
       async ({ page, per_page }) =>
-        wrapWithActions(
+        this.wrapWithActions(
           () => this.client.listApplications({ page, per_page, summary: true }),
           undefined,
           (result) =>
@@ -1079,7 +1914,7 @@ export class CoolifyMcpServer extends McpServer {
       'App details. Credentials (webhook secrets, basic-auth password, compose bodies, labels) are masked by default; pass reveal: true when you explicitly need them.',
       { uuid: z.string(), reveal: z.boolean().optional() },
       async ({ uuid, reveal }) =>
-        wrapWithActions(
+        this.wrapWithActions(
           () => this.client.getApplication(uuid, { reveal }),
           (app) => getApplicationActions(app.uuid, app.status),
         ),
@@ -1087,7 +1922,7 @@ export class CoolifyMcpServer extends McpServer {
 
     this.defineTool(
       'application',
-      'Manage app: create/update/delete/delete_preview',
+      'Manage app: create/update/move/delete/delete_preview',
       {
         action: z.enum([
           'create_public',
@@ -1096,6 +1931,7 @@ export class CoolifyMcpServer extends McpServer {
           'create_dockerimage',
           'create_dockerfile',
           'update',
+          'move',
           'delete',
           'delete_preview',
         ]),
@@ -1105,7 +1941,12 @@ export class CoolifyMcpServer extends McpServer {
         server_uuid: z.string().optional(),
         github_app_uuid: z.string().optional(),
         private_key_uuid: z.string().optional(),
-        destination_uuid: z.string().optional(),
+        destination_uuid: z
+          .string()
+          .optional()
+          .describe(
+            'Required if the server has multiple destinations; find it with `list_destinations`.',
+          ),
         git_repository: z.string().optional(),
         git_branch: z.string().optional(),
         environment_name: z.string().optional(),
@@ -1423,11 +2264,36 @@ export class CoolifyMcpServer extends McpServer {
             const { action: _, uuid: __, delete_volumes: ___, ...updateData } = args;
             return wrap(() => this.client.updateApplication(uuid, updateData));
           }
+          case 'move':
+            if (!uuid || !args.environment_uuid)
+              return {
+                content: [
+                  {
+                    type: 'text' as const,
+                    text: 'Error: uuid, environment_uuid required. Find the target environment_uuid with the `environments` tool.',
+                  },
+                ],
+              };
+            return this.guardDestructive(
+              extra.mcpReq.signal,
+              `Move an application to another environment.`,
+              async () => {
+                const app = await this.client.getApplication(uuid);
+                return moveResourcePrompt(
+                  'application',
+                  app.name || uuid,
+                  uuid,
+                  args.environment_uuid!,
+                  app.environment_uuid,
+                );
+              },
+              () => this.client.moveApplication(uuid, args.environment_uuid!),
+            );
           case 'delete':
             if (!uuid)
               return { content: [{ type: 'text' as const, text: 'Error: uuid required' }] };
             return this.guardDestructive(
-              extra.signal,
+              extra.mcpReq.signal,
               `Delete an application, and by default its persistent volumes.`,
               async () => {
                 const app = await this.client.getApplication(uuid);
@@ -1520,9 +2386,9 @@ export class CoolifyMcpServer extends McpServer {
 
     this.defineTool(
       'database',
-      'Manage database: create/delete',
+      'Manage database: create/update/move/delete. `update` is how you expose an existing database on a public port (`is_public` + `public_port`) or change limits/credentials. Credential fields must match the engine (postgres_* on postgresql, and so on); changing any *_user/*_password on update asks for confirmation, since every app holding the old value breaks.',
       {
-        action: z.enum(['create', 'delete']),
+        action: z.enum(['create', 'update', 'move', 'delete']),
         type: z
           .enum([
             'postgresql',
@@ -1539,15 +2405,41 @@ export class CoolifyMcpServer extends McpServer {
         server_uuid: z.string().optional(),
         project_uuid: z.string().optional(),
         environment_name: z.string().optional(),
+        environment_uuid: z
+          .string()
+          .optional()
+          .describe('Target environment for `move`; find it with the `environments` tool.'),
         destination_uuid: z
           .string()
           .optional()
-          .describe('Destination UUID. Required if server has multiple destinations.'),
+          .describe(
+            'Destination UUID. Required if the server has multiple destinations; find it with `list_destinations`.',
+          ),
         name: z.string().optional(),
         description: z.string().optional(),
         image: z.string().optional(),
-        is_public: z.boolean().optional(),
-        public_port: z.number().optional(),
+        is_public: z
+          .boolean()
+          .optional()
+          .describe(
+            'Expose on a public port. `true` asks for confirmation first, on create and update.',
+          ),
+        public_port: z
+          .number()
+          .nullable()
+          .optional()
+          .describe('Public port. On update, null clears the assigned port.'),
+        public_port_timeout: z.number().optional().describe('Update only'),
+        limits_memory: z
+          .string()
+          .optional()
+          .describe('Update only, e.g. "512m". limits_* take effect after a `control` restart.'),
+        limits_memory_swap: z.string().optional().describe('Update only'),
+        limits_memory_swappiness: z.number().optional().describe('Update only'),
+        limits_memory_reservation: z.string().optional().describe('Update only'),
+        limits_cpus: z.string().optional().describe('Update only, e.g. "1.5"'),
+        limits_cpuset: z.string().optional().describe('Update only'),
+        limits_cpu_shares: z.number().optional().describe('Update only'),
         instant_deploy: z.boolean().optional(),
         delete_volumes: z.boolean().optional(),
         // DB-specific optional fields
@@ -1573,10 +2465,36 @@ export class CoolifyMcpServer extends McpServer {
       },
       async (args, extra) => {
         const { action, type, uuid, delete_volumes, ...dbData } = args;
+        if (action === 'move') {
+          if (!uuid || !args.environment_uuid)
+            return {
+              content: [
+                {
+                  type: 'text' as const,
+                  text: 'Error: uuid, environment_uuid required. Find the target environment_uuid with the `environments` tool.',
+                },
+              ],
+            };
+          return this.guardDestructive(
+            extra.mcpReq.signal,
+            `Move a database to another environment.`,
+            async () => {
+              const db = await this.client.getDatabase(uuid);
+              return moveResourcePrompt(
+                'database',
+                db.name || uuid,
+                uuid,
+                args.environment_uuid!,
+                db.environment_uuid,
+              );
+            },
+            () => this.client.moveDatabase(uuid, args.environment_uuid!),
+          );
+        }
         if (action === 'delete') {
           if (!uuid) return { content: [{ type: 'text' as const, text: 'Error: uuid required' }] };
           return this.guardDestructive(
-            extra.signal,
+            extra.mcpReq.signal,
             `Delete a database, and by default its persistent volumes.`,
             async () => {
               const db = await this.client.getDatabase(uuid);
@@ -1585,7 +2503,71 @@ export class CoolifyMcpServer extends McpServer {
             () => this.client.deleteDatabase(uuid, { deleteVolumes: delete_volumes }),
           );
         }
+        if (action === 'update') {
+          if (!uuid) return { content: [{ type: 'text' as const, text: 'Error: uuid required' }] };
+          // Create-only fields: PATCH /databases/{uuid} rejects unknown keys
+          // with a 422, so strip them here. The rest destructure keeps
+          // `updateData` typed as the remainder of the schema.
+          /* eslint-disable @typescript-eslint/no-unused-vars -- create-only keys are peeled off, not used */
+          const {
+            server_uuid: _server,
+            project_uuid: _project,
+            environment_name: _env,
+            environment_uuid: _envUuid,
+            destination_uuid: _dest,
+            instant_deploy: _deploy,
+            ...updateData
+          } = dbData;
+          /* eslint-enable @typescript-eslint/no-unused-vars */
+          // An empty PATCH is a 200 that changed nothing — say so instead.
+          if (Object.values(updateData).every((v) => v === undefined)) {
+            return { content: [{ type: 'text' as const, text: 'Error: nothing to update' }] };
+          }
+          const doUpdate = (): Promise<Database> => this.client.updateDatabase(uuid, updateData);
+          // Two changes earn a confirmation: going public (Docker-network-only
+          // to internet-reachable, the widest non-delete change in the surface)
+          // and rotating a credential (every consumer holding the old value
+          // breaks on the spot). One call can do both, so one prompt must say
+          // both — a dialog that understates the blast radius is worse than none.
+          const exposing = updateData.is_public === true;
+          const rotated = DB_CREDENTIAL_FIELDS.filter((k) => updateData[k] !== undefined);
+          if (exposing || rotated.length > 0) {
+            return this.guardDestructive(
+              extra.mcpReq.signal,
+              exposing ? 'Expose a database on a public port.' : 'Rotate database credentials.',
+              async () => {
+                const db = await this.client.getDatabase(uuid);
+                // Both halves cross into the human's dialog: the name comes from
+                // the instance, the uuid is model-chosen text. Sanitize both.
+                const target = `database "${sanitizeForPrompt(db.name || uuid)}" (${sanitizeForPrompt(uuid)})`;
+                const parts: string[] = [];
+                if (exposing) {
+                  parts.push(
+                    `Expose ${target} on public port ${
+                      updateData.public_port ?? db.public_port ?? '(assigned by Coolify)'
+                    }. It becomes reachable from outside the Docker network.`,
+                  );
+                }
+                if (rotated.length > 0) {
+                  parts.push(
+                    `${exposing ? 'Also rotate' : `Rotate`} ${rotated.join(', ')}${exposing ? '' : ` on ${target}`}. Every application using the current value loses its connection immediately.`,
+                  );
+                }
+                return parts.join('\n\n');
+              },
+              doUpdate,
+            );
+          }
+          return wrap(doUpdate);
+        }
         // create
+        if (dbData.public_port === null) {
+          return {
+            content: [
+              { type: 'text' as const, text: 'Error: public_port cannot be null on create' },
+            ],
+          };
+        }
         if (!type || !args.server_uuid || !args.project_uuid) {
           return {
             content: [
@@ -1603,7 +2585,21 @@ export class CoolifyMcpServer extends McpServer {
           clickhouse: (d) => this.client.createClickhouse(d),
           dragonfly: (d) => this.client.createDragonfly(d),
         };
-        return wrap(() => dbMethods[type](dbData));
+        const doCreate = (): Promise<unknown> => dbMethods[type](dbData);
+        // Same end state as a guarded update — a public database — reached
+        // via create instead, so it gets the same confirmation.
+        if (dbData.is_public === true) {
+          return this.guardDestructive(
+            extra.mcpReq.signal,
+            'Create a database exposed on a public port.',
+            () =>
+              `Create ${sanitizeForPrompt(type)} database "${sanitizeForPrompt(dbData.name ?? '(unnamed)')}" exposed on public port ${
+                dbData.public_port ?? '(assigned by Coolify)'
+              }. It becomes reachable from outside the Docker network.`,
+            doCreate,
+          );
+        }
+        return wrap(doCreate);
       },
     );
 
@@ -1627,11 +2623,12 @@ export class CoolifyMcpServer extends McpServer {
 
     this.defineTool(
       'service',
-      "Manage service: create/update/delete/list_containers/update_application/start_application/stop_application/restart_application. A service is a multi-container stack; `list_containers` returns the applications and databases inside it, whose names are what the `logs` tool needs as `container`. Use `update_application` to change a sub-application's FQDN (url) or other settings. Use `start_application`/`stop_application`/`restart_application` to control sub-application lifecycle.",
+      "Manage service: create/update/move/delete/list_containers/update_application/start_application/stop_application/restart_application. A service is a multi-container stack; `list_containers` returns the applications and databases inside it, whose names are what the `logs` tool needs as `container`. Use `update_application` to change a sub-application's FQDN (url) or other settings. Use `start_application`/`stop_application`/`restart_application` to control sub-application lifecycle. `update` with `connect_to_docker_network` attaches the stack to the shared `coolify` network so other stacks can reach its containers by name.",
       {
         action: z.enum([
           'create',
           'update',
+          'move',
           'delete',
           'list_containers',
           'update_application',
@@ -1649,7 +2646,17 @@ export class CoolifyMcpServer extends McpServer {
         type: z.string().optional(),
         server_uuid: z.string().optional(),
         project_uuid: z.string().optional(),
-        environment_name: z.string().optional(),
+        environment_name: z.string().optional().describe('Create: this or environment_uuid'),
+        environment_uuid: z
+          .string()
+          .optional()
+          .describe('Create: this or environment_name. Move: the target environment.'),
+        destination_uuid: z
+          .string()
+          .optional()
+          .describe(
+            'Destination UUID (create only). Required if the server has multiple destinations — find it with `list_destinations`.',
+          ),
         name: z.string().optional(),
         description: z.string().optional(),
         instant_deploy: z.boolean().optional(),
@@ -1657,6 +2664,18 @@ export class CoolifyMcpServer extends McpServer {
           .string()
           .optional()
           .describe('Raw docker-compose YAML for custom services (auto base64-encoded)'),
+        connect_to_docker_network: z
+          .boolean()
+          .optional()
+          .describe(
+            'Attach the stack to the shared `coolify` Docker network (update only). Needed for cross-stack traffic by container name.',
+          ),
+        is_container_label_escape_enabled: z
+          .boolean()
+          .optional()
+          .describe(
+            'Set false before writing Traefik basic-auth labels, or Coolify double-escapes the $ in htpasswd hashes. Accepted on create and update.',
+          ),
         delete_volumes: z.boolean().optional(),
         url: z
           .string()
@@ -1710,22 +2729,59 @@ export class CoolifyMcpServer extends McpServer {
                 name: args.name,
                 description: args.description,
                 environment_name: args.environment_name,
+                environment_uuid: args.environment_uuid,
+                destination_uuid: args.destination_uuid,
                 instant_deploy: args.instant_deploy,
                 docker_compose_raw: args.docker_compose_raw,
+                is_container_label_escape_enabled: args.is_container_label_escape_enabled,
               }),
             );
           case 'update': {
             if (!uuid)
               return { content: [{ type: 'text' as const, text: 'Error: uuid required' }] };
-            // eslint-disable-next-line @typescript-eslint/no-unused-vars
-            const { action: _, uuid: __, delete_volumes: ___, ...updateData } = args;
+            const updateData: UpdateServiceRequest = {
+              name: args.name,
+              description: args.description,
+              docker_compose_raw: args.docker_compose_raw,
+              connect_to_docker_network: args.connect_to_docker_network,
+              instant_deploy: args.instant_deploy,
+              is_container_label_escape_enabled: args.is_container_label_escape_enabled,
+            };
+            if (Object.values(updateData).every((v) => v === undefined)) {
+              return { content: [{ type: 'text' as const, text: 'Error: nothing to update' }] };
+            }
             return wrap(() => this.client.updateService(uuid, updateData));
           }
+          case 'move':
+            if (!uuid || !args.environment_uuid)
+              return {
+                content: [
+                  {
+                    type: 'text' as const,
+                    text: 'Error: uuid, environment_uuid required. Find the target environment_uuid with the `environments` tool.',
+                  },
+                ],
+              };
+            return this.guardDestructive(
+              extra.mcpReq.signal,
+              `Move a service to another environment.`,
+              async () => {
+                const svc = await this.client.getService(uuid);
+                return moveResourcePrompt(
+                  'service',
+                  svc.name || uuid,
+                  uuid,
+                  args.environment_uuid!,
+                  svc.environment_uuid,
+                );
+              },
+              () => this.client.moveService(uuid, args.environment_uuid!),
+            );
           case 'delete':
             if (!uuid)
               return { content: [{ type: 'text' as const, text: 'Error: uuid required' }] };
             return this.guardDestructive(
-              extra.signal,
+              extra.mcpReq.signal,
               `Delete a service, and by default its persistent volumes.`,
               async () => {
                 const svc = await this.client.getService(uuid);
@@ -1760,7 +2816,7 @@ export class CoolifyMcpServer extends McpServer {
               });
             if (args.force_domain_override) {
               return this.guardDestructive(
-                extra.signal,
+                extra.mcpReq.signal,
                 'Override domain for service sub-application, potentially taking the domain from another resource.',
                 () =>
                   `Update sub-application ${appUuid} in service ${uuid} with force_domain_override=true. This may pull a live domain off another resource.`,
@@ -1835,7 +2891,7 @@ export class CoolifyMcpServer extends McpServer {
       },
       async ({ resource, uuid, destination_uuid, name, clone_volumes }) => {
         const data = { destination_uuid, name, clone_volumes };
-        return wrapWithActions(
+        return this.wrapWithActions(
           async (): Promise<ClonedResourceSummary> => {
             const cloned =
               resource === 'application'
@@ -1974,7 +3030,7 @@ export class CoolifyMcpServer extends McpServer {
           return actions;
         };
 
-        return wrapWithActions(() => methods[resource][action](uuid), getControlActions);
+        return this.wrapWithActions(() => methods[resource][action](uuid), getControlActions);
       },
     );
 
@@ -2026,15 +3082,48 @@ export class CoolifyMcpServer extends McpServer {
         // On `list`, an optional `key` narrows the response to that single
         // variable. This matters most with reveal=true: without it, asking
         // for one value dumps every secret on the resource to the MCP client.
-        const filterByKey = <T extends { key: string }>(vars: T[]): T[] =>
-          key ? vars.filter((v) => v.key === key) : vars;
+        if (action === 'list' && reveal === true && !key?.trim()) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'Error: reveal=true requires an exact key; refusing to return every environment variable',
+              },
+            ],
+          };
+        }
+        const hasReturnedValue = (value: unknown): boolean =>
+          value !== undefined && value !== null && value !== '***';
+        const filterByKey = <T extends { key: string; value?: string; real_value?: string }>(
+          vars: T[],
+        ): T[] => {
+          const filtered = key ? vars.filter((v) => v.key === key) : vars;
+          // `every`, not `some`: Coolify auto-creates a preview twin for each
+          // production application env var (#291), so an exact-key filter
+          // legitimately yields two rows, and one of them carrying the value
+          // is a successful read. v4.2 withholding strips every row, which
+          // this still catches.
+          if (
+            reveal === true &&
+            filtered.length > 0 &&
+            filtered.every((v) => !hasReturnedValue(v.value) && !hasReturnedValue(v.real_value))
+          ) {
+            throw new Error(
+              'Coolify did not return the requested environment variable value. The API or token does not support sensitive env-var reads; use a token with read:sensitive permission (and the required owner/admin role on newer Coolify versions).',
+            );
+          }
+          return filtered;
+        };
 
         if (resource === 'application') {
           switch (action) {
             case 'list':
               return wrap(async () =>
                 filterByKey(
-                  await this.client.listApplicationEnvVars(uuid, { summary: true, reveal }),
+                  await this.client.listApplicationEnvVars(uuid, {
+                    summary: !(reveal === true && Boolean(key?.trim())),
+                    reveal,
+                  }),
                 ),
               );
             case 'create':
@@ -2157,7 +3246,7 @@ export class CoolifyMcpServer extends McpServer {
     // =========================================================================
     this.defineTool(
       'shared_env',
-      "Manage inherited Coolify environment variables at team, project, environment, or server scope. This is separate from resource-specific env_vars. Values are masked as '***' unless reveal=true; use key or get with reveal to minimise secret exposure. Upstream has no single-item read route, so get performs a scoped list lookup by env_id.",
+      "Manage inherited (shared) Coolify env vars at team, project, environment, or server scope: list/get/create/update/delete. Separate from resource-specific env_vars. Values are masked as '***' by default. reveal=true returns plaintext for one variable only: on list it requires an exact key, or use get with env_id. get looks the env_id up in the scope's list (Coolify has no single-item read route).",
       {
         scope: z.enum(['team', 'project', 'environment', 'server']),
         action: z.enum(['list', 'get', 'create', 'update', 'delete']),
@@ -2207,6 +3296,31 @@ export class CoolifyMcpServer extends McpServer {
         if ((action === 'get' || action === 'update' || action === 'delete') && !env_id) {
           return { content: [{ type: 'text' as const, text: 'Error: env_id required' }] };
         }
+        // Same rule as env_vars: a reveal must name one variable, so asking for
+        // one value never dumps every secret in the scope.
+        if (action === 'list' && reveal === true && !args.key?.trim()) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'Error: reveal=true requires an exact key (or use get with env_id); refusing to return every shared variable',
+              },
+            ],
+          };
+        }
+        // v4.2+ strips values from tokens without sensitive-read scope. Say so,
+        // instead of handing back an empty value that reads like "unset".
+        const assertRevealed = (variables: SharedEnvironmentVariable[]): void => {
+          if (
+            reveal === true &&
+            variables.length > 0 &&
+            variables.every((v) => v.value === undefined || v.value === null)
+          ) {
+            throw new Error(
+              'Coolify did not return the requested shared variable value. The token needs read:sensitive permission (and the owner/admin role on newer Coolify versions).',
+            );
+          }
+        };
 
         const list = async (): Promise<SharedEnvironmentVariable[]> => {
           const variables =
@@ -2243,7 +3357,11 @@ export class CoolifyMcpServer extends McpServer {
 
         switch (action) {
           case 'list':
-            return wrap(list);
+            return wrap(async () => {
+              const variables = await list();
+              assertRevealed(variables);
+              return variables;
+            });
           case 'get':
             return wrap(async () => {
               const variable = (await list()).find((candidate) => candidate.id === env_id);
@@ -2252,6 +3370,7 @@ export class CoolifyMcpServer extends McpServer {
                   `Shared environment variable ${env_id} not found in ${scope} scope`,
                 );
               }
+              assertRevealed([variable]);
               return variable;
             });
           case 'create':
@@ -2325,7 +3444,7 @@ export class CoolifyMcpServer extends McpServer {
       'List deployments (summary)',
       { page: z.number().optional(), per_page: z.number().optional() },
       async ({ page, per_page }) =>
-        wrapWithActions(
+        this.wrapWithActions(
           () => this.client.listDeployments({ page, per_page, summary: true }),
           undefined,
           (result) =>
@@ -2354,12 +3473,12 @@ export class CoolifyMcpServer extends McpServer {
       },
       async ({ tag_or_uuid, force, wait, timeout_seconds }) => {
         if (!wait) {
-          return wrapWithActions(
+          return this.wrapWithActions(
             () => this.client.deployByTagOrUuid(tag_or_uuid, force),
             () => [{ tool: 'list_deployments', args: {}, hint: 'Check deployment status' }],
           );
         }
-        return wrapWithActions(
+        return this.wrapWithActions(
           () =>
             this.triggerAndWaitForDeploy(
               tag_or_uuid,
@@ -2385,18 +3504,19 @@ export class CoolifyMcpServer extends McpServer {
           .optional()
           .describe('rollback only: image commit/tag from rollback_images'),
         lines: z.number().optional(), // Include logs truncated to last N entries (omit for no logs)
-        page: z.number().optional(), // Log page (1=most recent, 2=older, etc.)
+        page: z.number().int().positive().optional(), // Log page for get; deployment page for list_for_app
+        per_page: z.number().int().positive().optional(), // list_for_app page size (default 10)
         max_chars: z.number().optional(), // Limit log output to last N chars (default: 50000)
         include_logs: z.boolean().optional(), // list_for_app only: include raw build logs (default false; upstream returns ~30KB per deployment)
       },
-      async ({ action, uuid, commit, lines, page, max_chars, include_logs }) => {
+      async ({ action, uuid, commit, lines, page, per_page, max_chars, include_logs }) => {
         switch (action) {
           case 'get':
             // If lines param specified, include logs and truncate
             if (lines !== undefined) {
               const p = page ?? 1;
               const ll = lines;
-              return wrapWithActions(
+              return this.wrapWithActions(
                 async () => {
                   const deployment = await this.client.getDeployment(uuid, {
                     includeLogs: true,
@@ -2445,7 +3565,7 @@ export class CoolifyMcpServer extends McpServer {
               );
             }
             // Otherwise return essential info without logs
-            return wrapWithActions(
+            return this.wrapWithActions(
               () => this.client.getDeployment(uuid),
               (dep) => getDeploymentActions(dep.uuid, dep.status, dep.application_uuid),
             );
@@ -2455,6 +3575,8 @@ export class CoolifyMcpServer extends McpServer {
             return wrap(async () => {
               const result = await this.client.listApplicationDeployments(uuid, {
                 includeLogs: include_logs,
+                ...(page !== undefined && { page }),
+                ...(per_page !== undefined && { perPage: per_page }),
               });
               // include_logs pulls raw build output onto each row — same
               // attacker-influenceable surface as the other log paths (FINDINGS #4).
@@ -2472,7 +3594,7 @@ export class CoolifyMcpServer extends McpServer {
             if (!commit) {
               return { content: [{ type: 'text' as const, text: 'Error: commit required' }] };
             }
-            return wrapWithActions(
+            return this.wrapWithActions(
               () => this.client.rollbackApplication(uuid, { commit }),
               (result) => getDeploymentActions(result.deployment_uuid, 'queued', uuid),
             );
@@ -2525,7 +3647,7 @@ export class CoolifyMcpServer extends McpServer {
               return wrap(() => this.client.updatePrivateKey(uuid, { name, description }));
             }
             return this.guardDestructive(
-              extra.signal,
+              extra.mcpReq.signal,
               `Replace an SSH private key's material. The current key is not recoverable.`,
               async () => {
                 const key = await this.client.getPrivateKey(uuid);
@@ -2549,7 +3671,7 @@ export class CoolifyMcpServer extends McpServer {
             // unguarded on purpose; a prompt on every delete is how prompts
             // stop being read.
             return this.guardDestructive(
-              extra.signal,
+              extra.mcpReq.signal,
               `Delete an SSH private key. Not recoverable from Coolify.`,
               async () => {
                 const key = await this.client.getPrivateKey(uuid);
@@ -2665,7 +3787,7 @@ export class CoolifyMcpServer extends McpServer {
             // sourced from the installation — they all lose their deploy
             // source at once — and it is countable, so the prompt counts it.
             return this.guardDestructive(
-              extra.signal,
+              extra.mcpReq.signal,
               `Delete a GitHub app installation. Every application sourced from it loses its deploy source.`,
               async () => {
                 // Full objects, necessarily: toApplicationSummary drops both
@@ -2889,7 +4011,7 @@ export class CoolifyMcpServer extends McpServer {
             // write-only in Coolify, so deletion is irreversible without the
             // original credential.
             return this.guardDestructive(
-              extra.signal,
+              extra.mcpReq.signal,
               `Delete a cloud-provider API token. Not recoverable from Coolify.`,
               async () => {
                 const stored = await this.client.getCloudToken(uuid);
@@ -2914,12 +4036,38 @@ export class CoolifyMcpServer extends McpServer {
     // =========================================================================
     this.defineTool(
       'storages',
-      'Manage persistent/file storages for app, database, or service: list/create/update/delete',
+      'Manage persistent/file storages for app, database, or service: list/create/update/delete, ' +
+        'plus volume backups (v4.2+): backup_set/backup_delete/backup_run. backup_set REPLACES ' +
+        'the schedule — omitted fields revert to defaults and there is no read-back endpoint, so ' +
+        'send it whole. backup_delete deletes the archives too.',
       {
         resource: z.enum(['application', 'database', 'service']),
-        action: z.enum(['list', 'create', 'update', 'delete']),
+        action: z.enum([
+          'list',
+          'create',
+          'update',
+          'delete',
+          'backup_set',
+          'backup_delete',
+          'backup_run',
+        ]),
         uuid: z.string(),
         storage_uuid: z.string().optional(),
+        // Volume backup schedule (backup_set only). Names and defaults mirror
+        // VolumeBackupScheduleRequest exactly; see the replace-semantics note there.
+        frequency: z.string().optional().describe('backup_set: cron, e.g. `0 2 * * *`. Required.'),
+        enabled: z.boolean().optional(),
+        save_s3: z.boolean().optional(),
+        disable_local_backup: z.boolean().optional(),
+        stop_during_backup: z.boolean().optional().describe('Downtime: stops the container.'),
+        s3_storage_uuid: z.string().optional(),
+        retention_amount_locally: z.number().optional(),
+        retention_days_locally: z.number().optional(),
+        retention_max_storage_locally: z.number().optional(),
+        retention_amount_s3: z.number().optional(),
+        retention_days_s3: z.number().optional(),
+        retention_max_storage_s3: z.number().optional(),
+        timeout: z.number().optional(),
         type: z.enum(['persistent', 'file']).optional(),
         mount_path: z.string().optional(),
         name: z.string().optional(),
@@ -2929,16 +4077,53 @@ export class CoolifyMcpServer extends McpServer {
         fs_path: z.string().optional(),
         is_preview_suffix_enabled: z.boolean().optional(),
       },
-      async (args) => {
+      async (args, extra) => {
         const { resource, action, uuid, storage_uuid } = args;
         if (action === 'create' && (!args.type || !args.mount_path))
           return { content: [{ type: 'text' as const, text: 'Error: type, mount_path required' }] };
+        if (action.startsWith('backup_') && !storage_uuid)
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'Error: storage_uuid required. List the storages first to find it.',
+              },
+            ],
+          };
+        if (action === 'backup_set' && !args.frequency)
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'Error: frequency required (cron, e.g. `0 2 * * *`). backup_set replaces the whole schedule, so send every field you want kept — Coolify has no endpoint to read the current one back.',
+              },
+            ],
+          };
         if (action === 'update' && (!args.type || !storage_uuid))
           return {
             content: [{ type: 'text' as const, text: 'Error: type, storage_uuid required' }],
           };
         if (action === 'delete' && !storage_uuid)
           return { content: [{ type: 'text' as const, text: 'Error: storage_uuid required' }] };
+        // Built once, read by all three resource branches. Undefined fields are
+        // dropped by `cleanRequestData`, so an omitted field takes Coolify's
+        // default rather than being sent as null — which is the replace
+        // behaviour the tool description warns about, made explicit here.
+        const backupSchedule = (): VolumeBackupScheduleRequest => ({
+          frequency: args.frequency!,
+          enabled: args.enabled,
+          save_s3: args.save_s3,
+          disable_local_backup: args.disable_local_backup,
+          stop_during_backup: args.stop_during_backup,
+          s3_storage_uuid: args.s3_storage_uuid,
+          retention_amount_locally: args.retention_amount_locally,
+          retention_days_locally: args.retention_days_locally,
+          retention_max_storage_locally: args.retention_max_storage_locally,
+          retention_amount_s3: args.retention_amount_s3,
+          retention_days_s3: args.retention_days_s3,
+          retention_max_storage_s3: args.retention_max_storage_s3,
+          timeout: args.timeout,
+        });
         const methods: Record<string, Record<string, () => Promise<unknown>>> = {
           application: {
             list: () => this.client.listApplicationStorages(uuid),
@@ -2965,6 +4150,10 @@ export class CoolifyMcpServer extends McpServer {
                 is_preview_suffix_enabled: args.is_preview_suffix_enabled,
               }),
             delete: () => this.client.deleteApplicationStorage(uuid, storage_uuid!),
+            backup_set: () =>
+              this.client.setApplicationStorageBackup(uuid, storage_uuid!, backupSchedule()),
+            backup_delete: () => this.client.deleteApplicationStorageBackup(uuid, storage_uuid!),
+            backup_run: () => this.client.runApplicationStorageBackup(uuid, storage_uuid!),
           },
           database: {
             list: () => this.client.listDatabaseStorages(uuid),
@@ -2991,6 +4180,10 @@ export class CoolifyMcpServer extends McpServer {
                 is_preview_suffix_enabled: args.is_preview_suffix_enabled,
               }),
             delete: () => this.client.deleteDatabaseStorage(uuid, storage_uuid!),
+            backup_set: () =>
+              this.client.setDatabaseStorageBackup(uuid, storage_uuid!, backupSchedule()),
+            backup_delete: () => this.client.deleteDatabaseStorageBackup(uuid, storage_uuid!),
+            backup_run: () => this.client.runDatabaseStorageBackup(uuid, storage_uuid!),
           },
           service: {
             list: () => this.client.listServiceStorages(uuid),
@@ -3017,8 +4210,30 @@ export class CoolifyMcpServer extends McpServer {
                 is_preview_suffix_enabled: args.is_preview_suffix_enabled,
               }),
             delete: () => this.client.deleteServiceStorage(uuid, storage_uuid!),
+            backup_set: () =>
+              this.client.setServiceStorageBackup(uuid, storage_uuid!, backupSchedule()),
+            backup_delete: () => this.client.deleteServiceStorageBackup(uuid, storage_uuid!),
+            backup_run: () => this.client.runServiceStorageBackup(uuid, storage_uuid!),
           },
         };
+        if (action === 'backup_delete') {
+          // The only genuinely destructive action in this tool that takes data
+          // with it. Upstream: "Delete the backup schedule and its local and S3
+          // archives" — so this is not "stop backing up", it is "stop backing up
+          // AND throw away every backup you already have". Those are different
+          // decisions and the prompt has to say which one is happening.
+          return this.guardDestructive(
+            extra.mcpReq.signal,
+            `Delete a volume backup schedule and every archive it has taken.`,
+            () =>
+              `Delete the backup schedule for storage ${sanitizeForPrompt(storage_uuid!)} on ` +
+              `${resource} ${sanitizeForPrompt(uuid)}?\n\n` +
+              `Its local and S3 archives are deleted with it, so existing backups of this volume ` +
+              `are gone and cannot be restored. Stopping future backups without discarding the ` +
+              `archives is \`backup_set\` with \`enabled: false\` instead. This cannot be undone.`,
+            () => methods[resource][action](),
+          );
+        }
         return wrap(() => methods[resource][action]());
       },
     );
@@ -3254,7 +4469,7 @@ export class CoolifyMcpServer extends McpServer {
             // turns it back on. Recovery is a trip to the Coolify UI, so this
             // is precisely a decision a human should be making.
             return this.guardDestructive(
-              extra.signal,
+              extra.mcpReq.signal,
               `Disable the Coolify API, which stops every tool in this server.`,
               () =>
                 `Disable the Coolify API?\n\n` +
@@ -3379,7 +4594,7 @@ export class CoolifyMcpServer extends McpServer {
         // The cost is one extra lookup on an already-failing request.
         let approved: Application[] | undefined;
         return this.guardDestructive(
-          extra.signal,
+          extra.mcpReq.signal,
           `Restart every application in a Coolify project.`,
           async () => {
             approved = await this.client.applicationsInProject(project_uuid);
@@ -3417,7 +4632,7 @@ export class CoolifyMcpServer extends McpServer {
           );
         }
         return this.guardDestructive(
-          extra.signal,
+          extra.mcpReq.signal,
           `Set env var "${sanitizeForPrompt(key)}" across ${app_uuids.length} applications.`,
           // Every other prompt names what it is about to touch, and this is the
           // one where that matters most: `app_uuids` is a list the *model*
@@ -3481,7 +4696,7 @@ export class CoolifyMcpServer extends McpServer {
         // set itself.
         let approved: Application[] | undefined;
         return this.guardDestructive(
-          extra.signal,
+          extra.mcpReq.signal,
           `EMERGENCY STOP: stop every running application on this Coolify instance.`,
           async () => {
             const apps = (await this.client.listApplications()) as Application[];
@@ -3535,7 +4750,7 @@ export class CoolifyMcpServer extends McpServer {
       async ({ project_uuid, force }, extra) => {
         let approved: Application[] | undefined;
         return this.guardDestructive(
-          extra.signal,
+          extra.mcpReq.signal,
           `Redeploy every application in a Coolify project.`,
           async () => {
             approved = await this.client.applicationsInProject(project_uuid);
@@ -3681,9 +4896,14 @@ export class CoolifyMcpServer extends McpServer {
       deleteErrorMessage = error instanceof Error ? error.message : String(error);
     }
 
+    // Only the cron fallback enables the task; in native mode a leftover task
+    // is disabled and never fires on its own.
     const cleanupNote = deleteErrorMessage
-      ? `WARNING: failed to delete one-off task ${taskUuid} — it will keep firing every minute ` +
-        `until it is removed manually. Delete error: ${deleteErrorMessage}`
+      ? executionMode === 'cron_fallback'
+        ? `WARNING: failed to delete one-off task ${taskUuid} — it will keep firing every minute ` +
+          `until it is removed manually. Delete error: ${deleteErrorMessage}`
+        : `WARNING: failed to delete one-off task ${taskUuid}. It is disabled and will not run ` +
+          `on its own, but remove it manually. Delete error: ${deleteErrorMessage}`
       : `One-off task ${taskUuid} deleted.`;
 
     if (executionSetupErrorMessage) {

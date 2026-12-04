@@ -1,5 +1,6 @@
 {
   "name": "cloud_tokens",
+  "title": "Cloud provider tokens",
   "description": "Manage cloud provider tokens (Hetzner/DigitalOcean): list/get/create/update/delete/validate",
   "annotations": {
     "destructiveHint": true
@@ -38,6 +39,6 @@
     "required": [
       "action"
     ],
-    "$schema": "http://json-schema.org/draft-07/schema#"
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
   }
 }
