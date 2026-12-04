@@ -29,7 +29,7 @@
         "type": "string"
       },
       "clone_volumes": {
-        "description": "Copy persistent volume data (default false). Coolify stops the source and copies in a background job after this call returns, with no completion status in the API; do not start the clone until the copy is confirmed finished.",
+        "description": "Copy persistent volume data (default false). Coolify stops the source and copies in a background job after this call returns, with no completion status in the API; do not start the clone until the copy is confirmed finished. For an application, the source can restart mid-copy, so the copy may be inconsistent.",
         "type": "boolean"
       }
     },

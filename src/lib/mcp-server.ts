@@ -3111,7 +3111,7 @@ export class CoolifyMcpServer extends McpServer {
     // and service clone controllers). The API exposes no status for the job.
     const CLONE_VOLUME_COPY_NOTE: Record<CloneResource, string> = {
       application:
-        "Volume data is still copying in a background Coolify job. Coolify stopped the source application and queued its redeploy separately from the copy. Coolify's API reports no completion status for this copy, and the source's status is not proof it ended. Do not start the clone until someone confirms the copy finished (Coolify's queue, or the clone's volume on the server).",
+        "Volume data is still copying in a background Coolify job. Coolify queued the source's stop, the copy and the source's redeploy as separate jobs, so the source can restart and write while it is copied, leaving an inconsistent copy. If you need a consistent copy, stop the source yourself first, or restore from a database backup instead. Coolify's API reports no completion status for this copy, and the source's status is not proof it ended. Do not start the clone until someone confirms the copy finished (Coolify's queue, or the clone's volume on the server).",
       database:
         "Volume data is still copying in a background Coolify job. Coolify queued: stop the source database, copy each volume, start the source again. Coolify's API reports no completion status for this copy, and the source's status is not proof it ended. Do not start the clone until someone confirms the copy finished (Coolify's queue, or the clone's volume on the server).",
       service:
@@ -3129,7 +3129,7 @@ export class CoolifyMcpServer extends McpServer {
           .boolean()
           .optional()
           .describe(
-            'Copy persistent volume data (default false). Coolify stops the source and copies in a background job after this call returns, with no completion status in the API; do not start the clone until the copy is confirmed finished.',
+            'Copy persistent volume data (default false). Coolify stops the source and copies in a background job after this call returns, with no completion status in the API; do not start the clone until the copy is confirmed finished. For an application, the source can restart mid-copy, so the copy may be inconsistent.',
           ),
       },
       async ({ resource, uuid, destination_uuid, name, clone_volumes }) => {

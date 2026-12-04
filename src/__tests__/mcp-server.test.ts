@@ -3585,6 +3585,13 @@ describe('dev-agent MCP tool handlers', () => {
       // the copy job, and a source can read as running before its stop runs.
       expect(parsed.data.volume_copy).toContain('no completion status');
       expect(parsed.data.volume_copy).not.toContain('running again');
+      // Only the application path runs stop, copy and redeploy as separate
+      // jobs, so only there can the source write mid-copy.
+      if (resource === 'application') {
+        expect(parsed.data.volume_copy).toContain('inconsistent');
+      } else {
+        expect(parsed.data.volume_copy).not.toContain('inconsistent');
+      }
     },
   );
 
