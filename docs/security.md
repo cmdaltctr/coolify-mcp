@@ -45,7 +45,8 @@ Confirmation is asked for on `stop_all_apps`, `redeploy_project`,
 `restart_project_apps`, `system disable_api`, application / database /
 service / project / environment deletes, the credential deletes
 (`private_keys`, `cloud_tokens`, `github_apps`, none recoverable from Coolify
-once gone), and `bulk_env_update` across more than three apps. Routine deletes
+once gone), `bulk_env_update` across more than three apps, and `clone` with
+`clone_volumes` (Coolify stops the source while it copies). Routine deletes
 (storages, scheduled tasks, individual env vars, backup schedules) deliberately
 stay unprompted: a dialog on every delete is how dialogs stop being read.
 Deleting a resource spells out whether its **persistent volumes** go with it.

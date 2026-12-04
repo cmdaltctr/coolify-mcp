@@ -3132,86 +3132,108 @@ export class CoolifyMcpServer extends McpServer {
             'Copy persistent volume data (default false). Coolify stops the source and copies in a background job after this call returns, with no completion status in the API; do not start the clone until the copy is confirmed finished. For an application, the source can restart mid-copy, so the copy may be inconsistent.',
           ),
       },
-      async ({ resource, uuid, destination_uuid, name, clone_volumes }) => {
+      async ({ resource, uuid, destination_uuid, name, clone_volumes }, extra) => {
         const data = { destination_uuid, name, clone_volumes };
-        return this.wrapWithActions(
-          async (): Promise<ClonedResourceSummary> => {
-            const cloned =
+        const runClone = async (): Promise<ClonedResourceSummary> => {
+          const cloned =
+            resource === 'application'
+              ? await this.client.cloneApplication(uuid, data)
+              : resource === 'database'
+                ? await this.client.cloneDatabase(uuid, data)
+                : await this.client.cloneService(uuid, data);
+
+          let created: Application | Database | Service | undefined;
+          let lookupWarning: string | undefined;
+          try {
+            created =
               resource === 'application'
-                ? await this.client.cloneApplication(uuid, data)
+                ? await this.client.getApplication(cloned.uuid)
                 : resource === 'database'
-                  ? await this.client.cloneDatabase(uuid, data)
-                  : await this.client.cloneService(uuid, data);
+                  ? await this.client.getDatabase(cloned.uuid)
+                  : await this.client.getService(cloned.uuid);
+          } catch (error) {
+            lookupWarning =
+              'Clone succeeded, but its detail lookup failed: ' +
+              (error instanceof Error ? error.message : String(error));
+          }
 
-            let created: Application | Database | Service | undefined;
-            let lookupWarning: string | undefined;
-            try {
-              created =
-                resource === 'application'
-                  ? await this.client.getApplication(cloned.uuid)
-                  : resource === 'database'
-                    ? await this.client.getDatabase(cloned.uuid)
-                    : await this.client.getService(cloned.uuid);
-            } catch (error) {
-              lookupWarning =
-                'Clone succeeded, but its detail lookup failed: ' +
-                (error instanceof Error ? error.message : String(error));
-            }
-
-            return {
-              uuid: cloned.uuid,
-              name: created?.name ?? name ?? cloned.uuid,
-              resource: resource as CloneResource,
-              destination_uuid,
-              project_uuid: created?.project_uuid,
-              environment_id: created?.environment_id,
-              environment_uuid: created?.environment_uuid,
-              environment_name:
-                'environment_name' in (created ?? {})
-                  ? (created as Database | Service).environment_name
-                  : undefined,
-              message: cloned.message,
-              lookup_warning: lookupWarning,
-              volume_copy: clone_volumes
-                ? CLONE_VOLUME_COPY_NOTE[resource as CloneResource]
+          return {
+            uuid: cloned.uuid,
+            name: created?.name ?? name ?? cloned.uuid,
+            resource: resource as CloneResource,
+            destination_uuid,
+            project_uuid: created?.project_uuid,
+            environment_id: created?.environment_id,
+            environment_uuid: created?.environment_uuid,
+            environment_name:
+              'environment_name' in (created ?? {})
+                ? (created as Database | Service).environment_name
                 : undefined,
-            };
-          },
-          (result): ResponseAction[] => {
-            const getTool =
-              result.resource === 'application'
-                ? 'get_application'
-                : result.resource === 'database'
-                  ? 'get_database'
-                  : 'get_service';
-            const actions: ResponseAction[] = [
-              { tool: getTool, args: { uuid: result.uuid }, hint: 'View clone' },
-              {
-                tool: 'env_vars',
-                args: { resource: result.resource, action: 'list', uuid: result.uuid },
-                hint: 'Inspect env vars',
-              },
-            ];
-            // Coolify copies volumes in a queued job after replying, writing
-            // straight into the clone's volume. Starting the clone before
-            // that job ends runs it on half-copied data, so suggest no start.
-            if (result.volume_copy) return actions;
-            if (result.resource === 'application') {
-              actions.push({
-                tool: 'deploy',
-                args: { tag_or_uuid: result.uuid },
-                hint: 'Deploy clone',
-              });
-            } else {
-              actions.push({
-                tool: 'control',
-                args: { resource: result.resource, action: 'start', uuid: result.uuid },
-                hint: 'Start clone',
-              });
-            }
-            return actions;
-          },
-        );
+            message: cloned.message,
+            lookup_warning: lookupWarning,
+            volume_copy: clone_volumes
+              ? CLONE_VOLUME_COPY_NOTE[resource as CloneResource]
+              : undefined,
+          };
+        };
+        if (clone_volumes === true) {
+          // Coolify stops the SOURCE for the copy (and redeploys an
+          // application source), so a volume clone takes the original down.
+          // A plain clone touches nothing that exists and stays unprompted.
+          return this.guardDestructive(
+            extra.mcpReq.signal,
+            `Clone a ${resource} with its volume data. Coolify stops the source while it copies.`,
+            async () => {
+              const source =
+                resource === 'application'
+                  ? await this.client.getApplication(uuid)
+                  : resource === 'database'
+                    ? await this.client.getDatabase(uuid)
+                    : await this.client.getService(uuid);
+              return (
+                `Clone ${resource} "${sanitizeForPrompt(source.name || uuid)}" (${sanitizeForPrompt(uuid)}) with its volume data?\n\n` +
+                `Coolify stops the source ${resource} while it copies` +
+                (resource === 'application' ? ' and then redeploys it' : ', then starts it again') +
+                '. Anything using it is down until then.'
+              );
+            },
+            runClone,
+          );
+        }
+        return this.wrapWithActions(runClone, (result): ResponseAction[] => {
+          const getTool =
+            result.resource === 'application'
+              ? 'get_application'
+              : result.resource === 'database'
+                ? 'get_database'
+                : 'get_service';
+          const actions: ResponseAction[] = [
+            { tool: getTool, args: { uuid: result.uuid }, hint: 'View clone' },
+            {
+              tool: 'env_vars',
+              args: { resource: result.resource, action: 'list', uuid: result.uuid },
+              hint: 'Inspect env vars',
+            },
+          ];
+          // Coolify copies volumes in a queued job after replying, writing
+          // straight into the clone's volume. Starting the clone before
+          // that job ends runs it on half-copied data, so suggest no start.
+          if (result.volume_copy) return actions;
+          if (result.resource === 'application') {
+            actions.push({
+              tool: 'deploy',
+              args: { tag_or_uuid: result.uuid },
+              hint: 'Deploy clone',
+            });
+          } else {
+            actions.push({
+              tool: 'control',
+              args: { resource: result.resource, action: 'start', uuid: result.uuid },
+              hint: 'Start clone',
+            });
+          }
+          return actions;
+        });
       },
     );
 

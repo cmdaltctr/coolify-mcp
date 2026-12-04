@@ -3509,7 +3509,8 @@ describe('dev-agent MCP tool handlers', () => {
     )._registeredTools[name]!;
 
   const callTool = (name: string, args: Record<string, unknown>): Promise<ToolResult> =>
-    getTool(name).handler(args, {}) as Promise<ToolResult>;
+    // The SDK always passes `mcpReq`; guarded actions read its abort signal.
+    getTool(name).handler(args, { mcpReq: {} }) as Promise<ToolResult>;
 
   it('clones an application, projects the new resource, and suggests next actions', async () => {
     jest
@@ -3574,12 +3575,15 @@ describe('dev-agent MCP tool handlers', () => {
         destination_uuid: 'destination-uuid',
         clone_volumes: true,
       });
-      const parsed = JSON.parse(result.content[0]!.text) as {
-        data: Record<string, unknown>;
-        _actions: Array<{ tool: string }>;
+      // A volume clone goes through the destructive guard, which returns the
+      // bare result: no follow-up actions at all, so no start to suggest.
+      const parsed = JSON.parse(result.content[0]!.text) as Record<string, unknown> & {
+        data: { volume_copy?: unknown };
       };
+      parsed.data = { volume_copy: parsed.volume_copy };
 
-      expect(parsed._actions.map((a) => a.tool)).not.toContain(startTool);
+      expect(JSON.stringify(parsed)).not.toContain(`"tool": "${startTool}"`);
+      expect(parsed._actions).toBeUndefined();
       expect(parsed.data.volume_copy).toContain('still copying');
       // The source running again is not proof: an app's redeploy runs beside
       // the copy job, and a source can read as running before its stop runs.

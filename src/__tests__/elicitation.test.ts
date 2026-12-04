@@ -1437,3 +1437,75 @@ describe('service storage create (#478)', () => {
     await h.close();
   });
 });
+
+describe('elicitation: clone with volume data', () => {
+  // clone_volumes makes Coolify stop the SOURCE for the copy (and redeploy it,
+  // for an application), so it takes production down. A plain clone touches
+  // nothing that exists and stays unprompted.
+  it('asks before a volume clone, naming the source and the stop', async () => {
+    const h = await harness(decline);
+    const client = h.server['client'];
+    jest.spyOn(client, 'getDatabase').mockResolvedValue({ uuid: 'db-1', name: 'prod-db' } as never);
+    const clone = jest.spyOn(client, 'cloneDatabase').mockResolvedValue({ uuid: 'new' });
+
+    const text = await h.call('clone', {
+      resource: 'database',
+      uuid: 'db-1',
+      destination_uuid: 'dest-1',
+      clone_volumes: true,
+    });
+
+    expect(h.prompts[0]).toContain('"prod-db"');
+    expect(h.prompts[0]).toContain('stops the source');
+    expect(clone).not.toHaveBeenCalled();
+    expect(text).toContain('Nothing was changed');
+    await h.close();
+  });
+
+  it('runs the volume clone once the human accepts', async () => {
+    const h = await harness(accept);
+    const client = h.server['client'];
+    jest.spyOn(client, 'getApplication').mockResolvedValue({ uuid: 'a', name: 'shop' } as never);
+    const clone = jest.spyOn(client, 'cloneApplication').mockResolvedValue({ uuid: 'new' });
+
+    const text = await h.call('clone', {
+      resource: 'application',
+      uuid: 'a',
+      destination_uuid: 'dest-1',
+      clone_volumes: true,
+    });
+
+    expect(clone).toHaveBeenCalledTimes(1);
+    expect(text).toContain('still copying');
+    await h.close();
+  });
+
+  it('does not ask for a clone without volume data', async () => {
+    const h = await harness(decline);
+    const client = h.server['client'];
+    jest.spyOn(client, 'getService').mockResolvedValue({ uuid: 'new' } as never);
+    const clone = jest.spyOn(client, 'cloneService').mockResolvedValue({ uuid: 'new' });
+
+    await h.call('clone', { resource: 'service', uuid: 's', destination_uuid: 'dest-1' });
+
+    expect(h.prompts).toEqual([]);
+    expect(clone).toHaveBeenCalledTimes(1);
+    await h.close();
+  });
+
+  it('refuses a volume clone under COOLIFY_MCP_REQUIRE_HUMAN when nobody can be asked', async () => {
+    const h = await harness(undefined, { requireElicitation: true });
+    const clone = jest.spyOn(h.server['client'], 'cloneDatabase');
+
+    const text = await h.call('clone', {
+      resource: 'database',
+      uuid: 'db-1',
+      destination_uuid: 'dest-1',
+      clone_volumes: true,
+    });
+
+    expect(clone).not.toHaveBeenCalled();
+    expect(text).toContain('requires human confirmation');
+    await h.close();
+  });
+});
