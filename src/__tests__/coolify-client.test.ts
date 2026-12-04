@@ -1,5 +1,12 @@
 import { jest, describe, it, expect, beforeEach } from '@jest/globals';
-import { CoolifyClient, errorHint, isRunningStatus } from '../lib/coolify-client.js';
+import {
+  CoolifyApiError,
+  CoolifyClient,
+  errorHint,
+  DOCTOR_POINTER,
+  redirectError,
+  isRunningStatus,
+} from '../lib/coolify-client.js';
 import type { ServiceType, CreateServiceRequest, EnvironmentVariable } from '../types/coolify.js';
 
 // Helper to create mock response
@@ -1138,6 +1145,24 @@ describe('CoolifyClient', () => {
         expect.any(Object),
       );
     });
+
+    it('appends pr to redeploy a preview (#425)', async () => {
+      mockFetch.mockResolvedValueOnce(mockResponse({ deployments: [] }));
+
+      await client.deployByTagOrUuid('xs0sgs4gog044s4k4c88kgsc', false, 42);
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        'http://localhost:3000/api/v1/deploy?uuid=xs0sgs4gog044s4k4c88kgsc&force=false&pr=42',
+        expect.any(Object),
+      );
+    });
+
+    it('refuses pr with a tag before calling Coolify (#425)', async () => {
+      await expect(client.deployByTagOrUuid('my-tag', false, 42)).rejects.toThrow(
+        'pr needs a single application uuid; "my-tag" reads as a tag or name.',
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
   });
 
   describe('private keys', () => {
@@ -1272,6 +1297,123 @@ describe('CoolifyClient', () => {
       mockFetch.mockRejectedValueOnce(new TypeError('fetch failed'));
 
       await expect(client.listServers()).rejects.toThrow('Failed to connect to Coolify server');
+    });
+
+    it('ends the errors doctor diagnoses with a pointer to it, and no others (#384)', async () => {
+      mockFetch.mockRejectedValueOnce(new TypeError('fetch failed'));
+      await expect(client.listServers()).rejects.toThrow(DOCTOR_POINTER);
+      expect(errorHint(401, '/servers')).toContain(DOCTOR_POINTER);
+      expect(errorHint(403, '/servers')).toContain(DOCTOR_POINTER);
+      expect(errorHint(404, '/rollback') ?? '').not.toContain(DOCTOR_POINTER);
+      expect(errorHint(405, '/servers') ?? '').not.toContain(DOCTOR_POINTER);
+      expect(errorHint(500, '/servers') ?? '').not.toContain(DOCTOR_POINTER);
+      // Composition, not just containment: one space, one full stop each.
+      expect(errorHint(401, '/servers')).toBe(
+        'Check that COOLIFY_ACCESS_TOKEN is valid and has the required scopes for this operation. On Coolify v4.2+, tokens belonging to a Member-role user are read-only and cannot deploy, start, stop, or modify resources. ' +
+          DOCTOR_POINTER,
+      );
+    });
+
+    it('refuses a redirect instead of following it, on both fetch paths (#453)', async () => {
+      const redirect = (location: string): Response =>
+        ({
+          ok: false,
+          status: 302,
+          statusText: 'Found',
+          headers: new Headers({ location }),
+          text: async () => '',
+        }) as Response;
+      mockFetch.mockResolvedValueOnce(
+        redirect('https://team.cloudflareaccess.com/cdn-cgi/access/login/x?kid=secret-ish'),
+      );
+      const error = (await client.listServers().catch((e: unknown) => e)) as CoolifyApiError;
+      expect(error).toBeInstanceOf(CoolifyApiError);
+      expect(error.status).toBe(302);
+      expect(error.message).toContain('Cloudflare Access intercepted the request');
+      expect(error.message).toContain('team.cloudflareaccess.com');
+      expect(error.message).toContain(DOCTOR_POINTER);
+      // The host only: a Location's query can carry anything.
+      expect(error.message).not.toContain('kid=');
+      expect(mockFetch).toHaveBeenLastCalledWith(
+        expect.any(String),
+        expect.objectContaining({ redirect: 'manual' }),
+      );
+      mockFetch.mockResolvedValueOnce(redirect('https://team.cloudflareaccess.com/login'));
+      await expect(client.getVersion()).rejects.toThrow('Cloudflare Access intercepted');
+      expect(mockFetch).toHaveBeenLastCalledWith(
+        expect.any(String),
+        expect.objectContaining({ redirect: 'manual' }),
+      );
+    });
+
+    it('names the fix for each kind of redirect (#453)', () => {
+      const base = 'http://coolify.example.com';
+      expect(
+        redirectError(301, 'https://coolify.example.com/api/v1/servers', base).message,
+      ).toContain(
+        'Coolify redirects http:// to https:// (HTTP 301). Use https://coolify.example.com as the base URL.',
+      );
+      expect(redirectError(302, 'https://sso.example.net/login', base).message).toContain(
+        'Coolify did not answer: HTTP 302 redirect to sso.example.net.',
+      );
+      expect(redirectError(302, null, base).message).toContain('redirect to an unstated address');
+      expect(redirectError(302, 'http://[bad', base).message).toContain('an unstated address');
+      expect(
+        redirectError(307, '/api/v1/elsewhere?x=1', 'https://coolify.example.com').message,
+      ).toContain('redirect to coolify.example.com/api/v1/elsewhere.');
+      // Access on a custom domain is still Access.
+      expect(
+        redirectError(
+          302,
+          'https://auth.example.com/cdn-cgi/access/login?k=v',
+          'https://coolify.example.com',
+        ).message,
+      ).toContain('Cloudflare Access intercepted the request');
+      // A hostile query naming Access is just another host.
+      expect(
+        redirectError(
+          302,
+          'https://evil.example/?next=cloudflareaccess.com',
+          'https://coolify.example.com',
+        ).message,
+      ).toContain('redirect to evil.example.');
+    });
+
+    it('does not read a 304, or a 3xx with no headers, as anything but what it is (#453)', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 304,
+        statusText: 'Not Modified',
+        text: async () => '',
+      } as Response);
+      await expect(client.listServers()).rejects.toThrow('HTTP 304');
+      mockFetch.mockResolvedValueOnce({ ok: false, status: 302, text: async () => '' } as Response);
+      await expect(client.listServers()).rejects.toThrow('redirect to an unstated address');
+    });
+
+    it('get_version, which bypasses request(), points at doctor on the same two failures (#384)', async () => {
+      mockFetch.mockRejectedValueOnce(new TypeError('fetch failed'));
+      await expect(client.getVersion()).rejects.toThrow(DOCTOR_POINTER);
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        statusText: 'Unauthorized',
+        text: async () => '',
+      } as Response);
+      await expect(client.getVersion()).rejects.toThrow(
+        `HTTP 401: Unauthorized (Check that COOLIFY_ACCESS_TOKEN is valid`,
+      );
+      mockFetch.mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        statusText: 'Unauthorized',
+        text: async () => '',
+      } as Response);
+      await expect(client.getVersion()).rejects.toThrow(DOCTOR_POINTER);
+      // Anything that is not a failed fetch passes through untouched.
+      const abort = new DOMException('aborted', 'AbortError');
+      mockFetch.mockRejectedValueOnce(abort);
+      await expect(client.getVersion()).rejects.toBe(abort);
     });
 
     it('should handle empty responses', async () => {
@@ -1763,6 +1905,30 @@ describe('CoolifyClient', () => {
         'http://localhost:3000/api/v1/applications?page=1&per_page=20',
         expect.any(Object),
       );
+    });
+
+    it('passes a list signal through to fetch, so a caller can abort a hung instance (#393)', async () => {
+      const signal = new AbortController().signal;
+      for (const call of [
+        (): Promise<unknown> => client.listServers({ signal }),
+        (): Promise<unknown> => client.listProjects({ signal }),
+        (): Promise<unknown> => client.listApplications({ signal }),
+        (): Promise<unknown> => client.listServices({ signal }),
+        (): Promise<unknown> => client.listDeployments({ signal }),
+        (): Promise<unknown> => client.listGitHubApps({ signal }),
+      ]) {
+        mockFetch.mockResolvedValueOnce(mockResponse([]));
+        await call();
+        expect(mockFetch).toHaveBeenLastCalledWith(
+          expect.any(String),
+          expect.objectContaining({ signal }),
+        );
+      }
+      // listDatabases makes two requests; both get it.
+      mockFetch.mockResolvedValueOnce(mockResponse([])).mockResolvedValueOnce(mockResponse([]));
+      await client.listDatabases({ signal });
+      const calls = mockFetch.mock.calls.slice(-2) as Array<[string, RequestInit]>;
+      expect(calls.map(([, init]) => init.signal)).toEqual([signal, signal]);
     });
 
     it('should list applications with summary', async () => {
@@ -2650,6 +2816,188 @@ describe('CoolifyClient', () => {
       is_buildtime: false,
       is_runtime: true,
     };
+
+    describe('environment mutation response masking', () => {
+      const request = { key: 'COMPOSER_AUTH', value: '{{team.COMPOSER_AUTH}}' };
+      const resolved = JSON.stringify({ 'github-oauth': { 'github.com': 'synthetic-credential' } });
+      const row = {
+        uuid: 'env-var-uuid',
+        ...request,
+        real_value: resolved,
+        is_buildtime: true,
+        is_runtime: false,
+        is_preview: false,
+      };
+      const masked = { ...row, value: '***', real_value: '***' };
+
+      const envError = async (
+        body: unknown,
+        status: number,
+        contentType = 'application/json',
+      ): Promise<string> => {
+        mockFetch.mockResolvedValueOnce(mockResponse(body, false, status, contentType));
+        const error = await client
+          .updateApplicationEnvVar('app-uuid', request)
+          .catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(CoolifyApiError);
+        expect((error as CoolifyApiError).status).toBe(status);
+        expect((error as CoolifyApiError).body).toBeUndefined();
+        return (error as CoolifyApiError).message;
+      };
+
+      it('keeps validation field names and messages but masks the submitted value', async () => {
+        const message = await envError(
+          {
+            message: 'The given data was invalid.',
+            errors: {
+              is_build_time: ['This field is not allowed.'],
+              value: [`The value ${request.value} is invalid.`],
+            },
+          },
+          422,
+        );
+        expect(message).toBe(
+          'The given data was invalid. - is_build_time: This field is not allowed.; value: The value *** is invalid.',
+        );
+      });
+
+      it('masks submitted values in bulk requests', async () => {
+        mockFetch.mockResolvedValueOnce(
+          mockResponse({ message: `Bad ${request.value} and ${resolved}x` }, false, 400),
+        );
+        const error = await client
+          .bulkUpdateApplicationEnvVars('app-uuid', {
+            data: [request, { key: 'OTHER', value: `${resolved}x` }],
+          })
+          .catch((e: unknown) => e);
+        expect((error as Error).message).toBe('Bad *** and ***');
+      });
+
+      it.each([
+        ['a', 'The given data was invalid.'],
+        ['data', 'The given *** was invalid.'],
+      ])('masks a submitted value of 4+ characters only (%s)', async (value, expected) => {
+        mockFetch.mockResolvedValueOnce(
+          mockResponse({ message: 'The given data was invalid.' }, false, 422),
+        );
+        const error = await client
+          .updateApplicationEnvVar('app-uuid', { key: 'K', value })
+          .catch((e: unknown) => e);
+        expect((error as Error).message).toBe(expected);
+      });
+
+      it('keeps the Member-role hint on a 403', async () => {
+        const message = await envError({ message: 'Forbidden.' }, 403);
+        expect(message).toContain('Member-role user are read-only');
+      });
+
+      it.each([
+        [
+          { message: `SQLSTATE: insert values (${request.value}, ${resolved})` },
+          'application/json',
+        ],
+        [resolved, 'text/plain'],
+        [`<html>${resolved}</html>`, 'text/html'],
+      ])('reports only the status for a 5xx (%#)', async (body, contentType) => {
+        const message = await envError(body, 500, contentType);
+        expect(message).toBe('HTTP 500: Error');
+      });
+
+      it('reports a redirect as a redirect, without its query', async () => {
+        const response = mockResponse('', false, 302, 'text/plain');
+        response.headers.set('location', `https://example.com/login?next=${resolved}`);
+        mockFetch.mockResolvedValueOnce(response);
+        const error = await client
+          .updateApplicationEnvVar('app-uuid', request)
+          .catch((e: unknown) => e);
+        expect((error as CoolifyApiError).status).toBe(302);
+        expect((error as Error).message).not.toContain('synthetic-credential');
+      });
+
+      it.each([
+        [resolved, 'text/plain'],
+        [`<html>${resolved}</html>`, 'text/html'],
+        [`{"real_value":"${resolved}`, 'application/json'],
+        ['"synthetic-credential"', 'application/json'],
+      ])(
+        'acknowledges opaque environment success bodies without echoing them',
+        async (body, contentType) => {
+          const response = mockResponse(body, true, 200, contentType);
+          response.text = async () => body;
+          mockFetch.mockResolvedValueOnce(response);
+          expect(await client.updateApplicationEnvVar('app-uuid', request)).toEqual({
+            message: 'Environment mutation completed.',
+          });
+        },
+      );
+
+      it('reports a connection failure without the raw cause', async () => {
+        mockFetch.mockRejectedValueOnce(new TypeError(`fetch failed: ${resolved}`));
+        const error = await client
+          .updateApplicationEnvVar('app-uuid', request)
+          .catch((e: unknown) => e);
+        expect((error as Error).message).toMatch(/^Failed to connect to Coolify server at /);
+        expect((error as Error).message).not.toContain('synthetic-credential');
+        expect((error as Error).cause).toBeUndefined();
+      });
+
+      it.each(['application', 'service', 'database'] as const)(
+        'preserves explicit %s environment reads',
+        async (resource) => {
+          mockFetch.mockResolvedValueOnce(mockResponse([row]));
+          const readers = {
+            application: () => client.listApplicationEnvVars('app-uuid', { reveal: true }),
+            service: () => client.listServiceEnvVars('svc-uuid', { reveal: true }),
+            database: () => client.listDatabaseEnvVars('db-uuid', { reveal: true }),
+          };
+          expect(await readers[resource]()).toEqual([row]);
+        },
+      );
+
+      it.each(['application', 'service', 'database'] as const)(
+        'masks every %s environment mutation, including nested values',
+        async (resource) => {
+          const methods = {
+            application: [
+              () => client.createApplicationEnvVar('app-uuid', request),
+              () => client.updateApplicationEnvVar('app-uuid', request),
+              () => client.bulkUpdateApplicationEnvVars('app-uuid', { data: [request] }),
+              () => client.deleteApplicationEnvVar('app-uuid', 'env-var-uuid'),
+            ],
+            service: [
+              () => client.createServiceEnvVar('svc-uuid', request),
+              () => client.updateServiceEnvVar('svc-uuid', request),
+              () => client.bulkUpdateServiceEnvVars('svc-uuid', { data: [request] }),
+              () => client.deleteServiceEnvVar('svc-uuid', 'env-var-uuid'),
+            ],
+            database: [
+              () => client.createDatabaseEnvVar('db-uuid', request),
+              () => client.updateDatabaseEnvVar('db-uuid', request),
+              () => client.bulkUpdateDatabaseEnvVars('db-uuid', { data: [request] }),
+              () => client.deleteDatabaseEnvVar('db-uuid', 'env-var-uuid'),
+            ],
+          };
+          for (const mutate of methods[resource]) {
+            for (const [response, expected] of [
+              [row, masked],
+              [[row], [masked]],
+              [
+                { data: [{ ...row, nested: { value: resolved, real_value: resolved } }] },
+                { data: [{ ...masked, nested: { value: '***', real_value: '***' } }] },
+              ],
+            ]) {
+              mockFetch.mockResolvedValueOnce(mockResponse(response));
+              expect(await mutate()).toEqual(expected);
+              const sent = mockFetch.mock.calls.at(-1)?.[1]?.body;
+              if (sent)
+                expect(JSON.parse(String(sent))).toEqual(
+                  String(sent).includes('"data"') ? { data: [request] } : request,
+                );
+            }
+          }
+        },
+      );
+    });
 
     it('should list application env vars with values masked by default (#159)', async () => {
       mockFetch.mockResolvedValueOnce(mockResponse([mockEnvVar]));
@@ -3986,32 +4334,6 @@ describe('CoolifyClient', () => {
       } as Response);
 
       await expect(client.getVersion()).rejects.toThrow('HTTP 401: Unauthorized');
-    });
-
-    it('should validate connection successfully', async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        text: async () => 'v4.0.0',
-      } as Response);
-
-      await expect(client.validateConnection()).resolves.not.toThrow();
-    });
-
-    it('should throw on failed connection validation', async () => {
-      mockFetch.mockRejectedValueOnce(new TypeError('fetch failed'));
-
-      await expect(client.validateConnection()).rejects.toThrow(
-        'Failed to connect to Coolify server',
-      );
-    });
-
-    it('should handle non-Error exceptions in validateConnection', async () => {
-      mockFetch.mockRejectedValueOnce('string error');
-
-      await expect(client.validateConnection()).rejects.toThrow(
-        'Failed to connect to Coolify server: Unknown error',
-      );
     });
 
     it('should use default lines for getApplicationLogs', async () => {
@@ -7033,6 +7355,14 @@ describe('isRunningStatus', () => {
 });
 
 describe('errorHint', () => {
+  it('explains a storage 422, naming host_path as removed in 4.3.22 (#416)', () => {
+    const hint = errorHint(422, '/applications/app-uuid/storages');
+    expect(hint).toMatch(/host_path.*4\.3\.22/);
+    expect(hint).toMatch(/mount_path/);
+    expect(errorHint(422, '/databases/db-uuid/storages')).toBe(hint);
+    expect(errorHint(422, '/applications/app-uuid/storages/st-uuid/backups')).toBeUndefined();
+  });
+
   it('hints at the command-length limit for a 500 on a scheduled-tasks path', () => {
     expect(errorHint(500, '/applications/app-uuid/scheduled-tasks')).toMatch(/varchar\(255\)/);
     expect(errorHint(500, '/services/svc-uuid/scheduled-tasks/task-uuid')).toMatch(
@@ -7187,34 +7517,6 @@ describe('CoolifyClient dev-agent enablement endpoints', () => {
 
     await expect(client.cloneApplication('app-uuid', { destination_uuid: '' })).rejects.toThrow(
       /Validation failed/,
-    );
-  });
-
-  it('lists rollback images and queues an application rollback', async () => {
-    mockFetch
-      .mockResolvedValueOnce(
-        mockResponse({
-          current: 'new-commit',
-          images: [{ tag: 'old-commit', created_at: '2026-08-01', is_current: false }],
-        }),
-      )
-      .mockResolvedValueOnce(
-        mockResponse({ message: 'Rollback queued.', deployment_uuid: 'dep-uuid' }),
-      );
-
-    await client.listApplicationRollbackImages('app-uuid');
-    await client.rollbackApplication('app-uuid', { commit: 'old-commit' });
-
-    expect(mockFetch).toHaveBeenNthCalledWith(
-      1,
-      'http://localhost:3000/api/v1/applications/app-uuid/rollback-images',
-      expect.any(Object),
-    );
-    expect(mockFetch.mock.calls[0]?.[1]?.method ?? 'GET').toBe('GET');
-    expect(mockFetch).toHaveBeenNthCalledWith(
-      2,
-      'http://localhost:3000/api/v1/applications/app-uuid/rollback',
-      expect.objectContaining({ method: 'POST', body: JSON.stringify({ commit: 'old-commit' }) }),
     );
   });
 
@@ -7619,5 +7921,279 @@ describe('volume backups on a pre-4.2 instance (#305)', () => {
     expect(errorHint(404, '/applications/app-1/storages/stor-1/backups')).toContain(
       'database_backups',
     );
+  });
+});
+
+describe('dashboard links (#342)', () => {
+  const UI = 'https://coolify.example.com';
+  const makeClient = (uiUrl?: string): CoolifyClient =>
+    new CoolifyClient({ baseUrl: 'http://coolify:8080', uiUrl, accessToken: 'test-token' });
+
+  // One project, two environments, as `GET /projects/{uuid}` returns them.
+  const stubEstate = (client: CoolifyClient) => {
+    const list = jest
+      .spyOn(client, 'listProjects')
+      .mockResolvedValue([{ id: 1, uuid: 'proj-1', name: 'p' }] as never);
+    const get = jest.spyOn(client, 'getProject').mockResolvedValue({
+      id: 1,
+      uuid: 'proj-1',
+      name: 'p',
+      environments: [
+        { id: 27, uuid: 'env-prod', name: 'production', created_at: '', updated_at: '' },
+        { id: 28, uuid: 'env-stage', name: 'staging', created_at: '', updated_at: '' },
+      ],
+    } as never);
+    jest.spyOn(client, 'getApplication').mockResolvedValue({ environment_id: 27 } as never);
+    jest.spyOn(client, 'getDatabase').mockResolvedValue({ environment_id: 28 } as never);
+    jest.spyOn(client, 'getService').mockResolvedValue({ environment_id: 27 } as never);
+    jest.spyOn(client, 'getDeployment').mockResolvedValue({ application_uuid: 'app-1' } as never);
+    return { list, get };
+  };
+
+  // Path shapes from coollabsio/coolify routes/web.php, unchanged v4.0.0 → v4.3.23.
+  it.each([
+    ['server', 'srv-1', '/server/srv-1'],
+    ['project', 'proj-1', '/project/proj-1'],
+    ['private_key', 'key-1', '/security/private-key/key-1'],
+    ['environment', 'env-stage', '/project/proj-1/environment/env-stage'],
+    ['application', 'app-1', '/project/proj-1/environment/env-prod/application/app-1'],
+    ['database', 'db-1', '/project/proj-1/environment/env-stage/database/db-1'],
+    ['service', 'svc-1', '/project/proj-1/environment/env-prod/service/svc-1'],
+    [
+      'deployment',
+      'dep-1',
+      '/project/proj-1/environment/env-prod/application/app-1/deployment/dep-1',
+    ],
+  ] as const)('%s → %s', async (resource, uuid, path) => {
+    const client = makeClient(UI);
+    stubEstate(client);
+
+    expect(await client.resourceUrl(resource, uuid)).toEqual({
+      url: `${UI}${path}`,
+      internal: false,
+    });
+  });
+
+  it('flags a link built on an internal base URL, and only that', async () => {
+    expect(await makeClient().resourceUrl('server', 'srv-1')).toEqual({
+      url: 'http://coolify:8080/server/srv-1',
+      internal: true,
+    });
+    const publicBase = new CoolifyClient({
+      baseUrl: 'https://coolify.example.com',
+      accessToken: 'test-token',
+    });
+    expect((await publicBase.resourceUrl('server', 'srv-1')).internal).toBe(false);
+  });
+
+  it('keeps every other link working when one project cannot be read, and names it', async () => {
+    const client = makeClient(UI);
+    const { list, get } = stubEstate(client);
+    list.mockResolvedValue([
+      { id: 1, uuid: 'proj-1', name: 'p' },
+      { id: 2, uuid: 'proj-locked', name: 'q' },
+    ] as never);
+    const detail = get.getMockImplementation()!;
+    get.mockImplementation(async (uuid: string) => {
+      if (uuid === 'proj-locked') throw new Error('HTTP 403');
+      return detail(uuid);
+    });
+
+    await expect(client.resourceUrl('application', 'app-1')).resolves.toMatchObject({
+      url: `${UI}/project/proj-1/environment/env-prod/application/app-1`,
+    });
+    jest.spyOn(client, 'getService').mockResolvedValue({ environment_id: 99 } as never);
+    await expect(client.resourceUrl('service', 'svc-9')).rejects.toThrow(
+      'Could not read 1 project(s): proj-locked.',
+    );
+  });
+
+  it('counts a project detail with no environments list as unread', async () => {
+    const client = makeClient(UI);
+    const { get } = stubEstate(client);
+    get.mockResolvedValue({ id: 1, uuid: 'proj-1', name: 'p' } as never);
+
+    await expect(client.resourceUrl('application', 'app-1')).rejects.toThrow(
+      'Could not read 1 project(s): proj-1.',
+    );
+  });
+
+  it('says so when Coolify returns no environment for the resource', async () => {
+    const client = makeClient(UI);
+    stubEstate(client);
+    jest.spyOn(client, 'getApplication').mockResolvedValue({} as never);
+
+    await expect(client.resourceUrl('application', 'app-1')).rejects.toThrow(
+      'Coolify did not return an environment for application app-1.',
+    );
+  });
+
+  it('links a deployment by its deployment_uuid, whichever id was passed', async () => {
+    const client = makeClient(UI);
+    stubEstate(client);
+    jest.spyOn(client, 'getDeployment').mockResolvedValue({
+      uuid: 'row-7',
+      deployment_uuid: 'dep-1',
+      application_uuid: 'app-1',
+    } as never);
+
+    expect((await client.resourceUrl('deployment', 'row-7')).url).toBe(
+      `${UI}/project/proj-1/environment/env-prod/application/app-1/deployment/dep-1`,
+    );
+  });
+
+  it('builds the environment index once and reuses it', async () => {
+    const client = makeClient(UI);
+    const { list, get } = stubEstate(client);
+
+    await client.resourceUrl('application', 'app-1');
+    await client.resourceUrl('database', 'db-1');
+
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it('rebuilds once on a miss, then names what it could not find', async () => {
+    const client = makeClient(UI);
+    const { list } = stubEstate(client);
+    await client.resourceUrl('application', 'app-1');
+    jest.spyOn(client, 'getService').mockResolvedValue({ environment_id: 99 } as never);
+
+    await expect(client.resourceUrl('service', 'svc-9')).rejects.toThrow(
+      'Could not find the project and environment for service svc-9.',
+    );
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not keep a failed index build', async () => {
+    const client = makeClient(UI);
+    const { list } = stubEstate(client);
+    list.mockRejectedValueOnce(new Error('HTTP 500'));
+
+    await expect(client.resourceUrl('application', 'app-1')).rejects.toThrow('HTTP 500');
+    await expect(client.resourceUrl('application', 'app-1')).resolves.toMatchObject({
+      url: `${UI}/project/proj-1/environment/env-prod/application/app-1`,
+    });
+  });
+});
+
+describe('rollback (#442)', () => {
+  const APP = 'xs0sgs4gog044s4k4c88kgsc';
+  const make = (): CoolifyClient =>
+    new CoolifyClient({ baseUrl: 'http://localhost:3000', accessToken: 'test-token' });
+  const images = (...tags: string[]) => ({
+    current: tags[0] ?? null,
+    images: tags.map((tag) => ({ tag, created_at: '2026-09-30', is_current: tag === tags[0] })),
+  });
+
+  it('refuses a name before any request', async () => {
+    const client = make();
+    const list = jest.spyOn(client, 'listRollbackImages');
+    await expect(client.rollbackApplication('shop-frontend', 'abc123')).rejects.toThrow(
+      '"shop-frontend" reads as a tag or name',
+    );
+    expect(list).not.toHaveBeenCalled();
+  });
+
+  it('refuses a tag that is not a rollback image, naming the ones that are', async () => {
+    const client = make();
+    jest.spyOn(client, 'listRollbackImages').mockResolvedValue(images('aaa111', 'bbb222'));
+    const post = jest.spyOn(client as unknown as { request: () => Promise<unknown> }, 'request');
+
+    await expect(client.rollbackApplication(APP, 'zzz999')).rejects.toThrow(
+      '"zzz999" is not a rollback image for this application. Available: aaa111, bbb222.',
+    );
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('does not block on an empty list, which means Coolify could not look', async () => {
+    const client = make();
+    jest.spyOn(client, 'listRollbackImages').mockResolvedValue(images());
+    const post = jest
+      .spyOn(client as unknown as { request: (...a: unknown[]) => Promise<unknown> }, 'request')
+      .mockResolvedValue({ message: 'Rollback deployment queued.', deployment_uuid: 'dep-9' });
+
+    const result = await client.rollbackApplication(APP, 'abc123');
+
+    expect(post).toHaveBeenCalledWith(`/applications/${APP}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({ commit: 'abc123' }),
+    });
+    expect(result).toEqual({
+      message: 'Rollback deployment queued.',
+      deployments: [
+        { message: 'Rollback deployment queued.', resource_uuid: APP, deployment_uuid: 'dep-9' },
+      ],
+    });
+  });
+
+  it('passes a skipped rollback through with no deployment to follow', async () => {
+    const client = make();
+    jest.spyOn(client, 'listRollbackImages').mockResolvedValue(images('abc123'));
+    jest
+      .spyOn(client as unknown as { request: (...a: unknown[]) => Promise<unknown> }, 'request')
+      .mockResolvedValue({ message: 'Deployment already queued.' });
+
+    expect((await client.rollbackApplication(APP, 'abc123')).deployments).toEqual([
+      { message: 'Deployment already queued.', resource_uuid: APP },
+    ]);
+  });
+
+  it('lets a failed images check through as unknown, but not a 404', async () => {
+    const client = make();
+    const post = jest
+      .spyOn(client as unknown as { request: (...a: unknown[]) => Promise<unknown> }, 'request')
+      .mockResolvedValue({ message: 'Rollback deployment queued.', deployment_uuid: 'dep-9' });
+    const list = jest
+      .spyOn(client, 'listRollbackImages')
+      .mockRejectedValueOnce(new CoolifyApiError('HTTP 500', 500));
+
+    await expect(client.rollbackApplication(APP, 'abc123')).resolves.toMatchObject({
+      deployments: [{ deployment_uuid: 'dep-9' }],
+    });
+
+    list.mockRejectedValueOnce(new CoolifyApiError('Not found.', 404));
+    post.mockClear();
+    await expect(client.rollbackApplication(APP, 'abc123')).rejects.toThrow('Not found.');
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('treats a response with no images field as unknown', async () => {
+    const client = make();
+    jest.spyOn(client, 'listRollbackImages').mockResolvedValue({ current: null } as never);
+    jest
+      .spyOn(client as unknown as { request: (...a: unknown[]) => Promise<unknown> }, 'request')
+      .mockResolvedValue({ message: 'ok' });
+
+    await expect(client.rollbackApplication(APP, 'abc123')).resolves.toBeDefined();
+  });
+
+  it('GETs the images route and caps the list at 20, counting the rest', async () => {
+    const client = make();
+    const many = Array.from({ length: 23 }, (_, i) => ({ tag: `t${i}` }));
+    const originalFetch = global.fetch;
+    const fetchMock = jest.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ current: 't0', images: many }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    global.fetch = fetchMock;
+    try {
+      const result = await client.listRollbackImages(APP);
+
+      expect(String(fetchMock.mock.calls[0][0])).toBe(
+        `http://localhost:3000/api/v1/applications/${APP}/rollback-images`,
+      );
+      expect(result.images).toHaveLength(20);
+      expect(result.omitted).toBe(3);
+    } finally {
+      global.fetch = originalFetch;
+    }
+  });
+
+  it('explains a 404 on the rollback routes as needing Coolify 4.3', () => {
+    expect(errorHint(404, `/applications/${APP}/rollback`)).toMatch(/v4\.3/);
+    expect(errorHint(404, `/applications/${APP}/rollback-images`)).toMatch(/v4\.3/);
   });
 });

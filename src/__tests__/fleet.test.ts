@@ -85,6 +85,29 @@ async function connect(server: CoolifyMcpServer, withElicitation = false): Promi
 }
 
 describe('registryFromEnv', () => {
+  it("carries COOLIFY_UI_URL and a fleet entry's ui_url, trailing slash trimmed (#342)", () => {
+    expect(
+      registryFromEnv({
+        COOLIFY_BASE_URL: 'http://coolify:8080',
+        COOLIFY_ACCESS_TOKEN: PROD_TOKEN,
+        COOLIFY_UI_URL: 'https://coolify.example.com/',
+      }).default.uiUrl,
+    ).toBe('https://coolify.example.com');
+    const fleet = registryFromEnv({
+      COOLIFY_INSTANCES: JSON.stringify([
+        { name: 'prod', url: PROD, token: PROD_TOKEN, ui_url: 'https://ui.example.com/' },
+      ]),
+    });
+    expect(fleet.default.uiUrl).toBe('https://ui.example.com');
+    expect(() =>
+      registryFromEnv({
+        COOLIFY_INSTANCES: JSON.stringify([
+          { name: 'prod', url: PROD, token: PROD_TOKEN, ui_url: 'ui.example.com' },
+        ]),
+      }),
+    ).toThrow('COOLIFY_INSTANCES[0] ("prod") "ui_url" must start with http:// or https://');
+  });
+
   it('builds a single "default" instance from the classic vars, with no fleet surface', () => {
     const registry = registryFromEnv({
       COOLIFY_BASE_URL: 'https://coolify.example.com/',
@@ -230,6 +253,14 @@ describe('fleet mode (#367)', () => {
     await h.close();
   });
 
+  it('never reports `instance` as an ignored key (#438)', async () => {
+    const h = await connect(new CoolifyMcpServer(fleetRegistry()));
+    const text = await h.call('get_version', { instance: 'staging' });
+    expect(text).toContain('staging.example.com');
+    expect(text).not.toContain('Note: ignored');
+    await h.close();
+  });
+
   it('keeps concurrent calls against different instances apart', async () => {
     const h = await connect(new CoolifyMcpServer(fleetRegistry()));
     const [staging, prod] = await Promise.all([
@@ -294,6 +325,61 @@ describe('fleet mode (#367)', () => {
     expect(rows[1].default).toBe(false);
     expect(rows[1].version).toContain('staging.example.com');
     expect(text).not.toContain('sentineltoken');
+    await h.close();
+  });
+
+  it('list_instances gives every instance one deadline, so a hung one cannot hold it (#454)', async () => {
+    const deadline = new AbortController();
+    const timeout = jest.spyOn(AbortSignal, 'timeout').mockReturnValue(deadline.signal);
+    const healthy = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: unknown, init?: unknown) => {
+      if (!String(url).startsWith(STAGING)) return healthy(url, init);
+      const signal = (init as RequestInit).signal as AbortSignal;
+      return new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason));
+        deadline.abort(new DOMException('deadline', 'TimeoutError'));
+      });
+    });
+    const h = await connect(new CoolifyMcpServer(fleetRegistry()));
+    try {
+      const rows = JSON.parse(await h.call('list_instances', {})) as Array<Record<string, unknown>>;
+      expect(timeout).toHaveBeenCalledWith(10_000);
+      expect(rows[0]).toMatchObject({ name: 'prod' });
+      expect(rows[0].version).toBeDefined();
+      expect(rows[1]).toMatchObject({ name: 'staging' });
+      expect(rows[1].error).toBe('no answer within 10 s');
+    } finally {
+      timeout.mockRestore();
+      await h.close();
+    }
+  });
+
+  it('list_instances reports a non-Error failure as text', async () => {
+    const healthy = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: unknown, init?: unknown) => {
+      if (String(url).startsWith(STAGING)) throw 'socket hang up';
+      return healthy(url, init);
+    });
+    const h = await connect(new CoolifyMcpServer(fleetRegistry()));
+    const rows = JSON.parse(await h.call('list_instances', {})) as Array<Record<string, unknown>>;
+    expect(rows[1].error).toBe('socket hang up');
+    await h.close();
+  });
+
+  it('list_instances names Cloudflare Access when it intercepts one instance (#453)', async () => {
+    const healthy = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url: unknown, init?: unknown) =>
+      String(url).startsWith(STAGING)
+        ? new Response(null, {
+            status: 302,
+            headers: { location: 'https://team.cloudflareaccess.com/cdn-cgi/access/login' },
+          })
+        : healthy(url, init),
+    );
+    const h = await connect(new CoolifyMcpServer(fleetRegistry()));
+    const rows = JSON.parse(await h.call('list_instances', {})) as Array<Record<string, unknown>>;
+    expect(rows[0].version).toBeDefined();
+    expect(String(rows[1].error)).toContain('Cloudflare Access intercepted the request');
     await h.close();
   });
 

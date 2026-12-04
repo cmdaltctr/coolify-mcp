@@ -45,18 +45,18 @@ The refreshed `docs/coolify-openapi.yaml` was copied unchanged from that Coolify
 
 The end-to-end development loop does not need another MCP concept. Each step maps to an existing or targeted consolidated primitive:
 
-| Agent step                                           | MCP primitive                                                                |
-| ---------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Inspect existing infrastructure                      | `get_infrastructure_overview`, resource list/get tools                       |
-| Clone or create resources                            | `clone`, `application`, `database`, `service`                                |
-| Choose or manage placement                           | `destinations`                                                               |
-| Apply inherited and resource configuration           | `shared_env`, then `env_vars`                                                |
-| Deploy and wait                                      | `deploy(wait=true)`                                                          |
-| Inspect builds and runtime                           | `deployment`, `logs`, `diagnose_app`, `diagnose_server`                      |
-| Run tests, migrations, or health checks in-container | `scheduled_tasks(action="run_once")`                                         |
-| Redeploy and verify a source fix                     | `deploy`, status/log tools                                                   |
-| Recover a bad application deployment                 | `deployment(action="rollback_images")`, then `deployment(action="rollback")` |
-| Remove disposable resources                          | the existing application/database/service delete actions                     |
+| Agent step                                           | MCP primitive                                                            |
+| ---------------------------------------------------- | ------------------------------------------------------------------------ |
+| Inspect existing infrastructure                      | `get_infrastructure_overview`, resource list/get tools                   |
+| Clone or create resources                            | `clone`, `application`, `database`, `service`                            |
+| Choose or manage placement                           | `destinations`                                                           |
+| Apply inherited and resource configuration           | `shared_env`, then `env_vars`                                            |
+| Deploy and wait                                      | `deploy(wait=true)`                                                      |
+| Inspect builds and runtime                           | `deployment`, `logs`, `diagnose_app`, `diagnose_server`                  |
+| Run tests, migrations, or health checks in-container | `scheduled_tasks(action="run_once")`                                     |
+| Redeploy and verify a source fix                     | `deploy`, status/log tools                                               |
+| Recover a bad application deployment                 | `deployment(action="rollback_images")`, then `deploy(rollback_to=<tag>)` |
+| Remove disposable resources                          | the existing application/database/service delete actions                 |
 
 Source changes remain the responsibility of a GitHub MCP or other source-control client. The Coolify MCP supplies the deployment-side primitives and deliberately does not automate that cross-system workflow.
 

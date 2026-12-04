@@ -23,18 +23,23 @@ export interface LiveCredentials {
 }
 
 /**
- * First non-empty variable wins. Empty counts as unset: an empty ambient
- * `COOLIFY_URL` must not hide a real `COOLIFY_BASE_URL` and skip every suite.
+ * `.env` wins over the shell, then the test-specific name wins over the
+ * server's. Source is checked before name: otherwise a shell `COOLIFY_URL`
+ * would beat a `.env` `COOLIFY_BASE_URL`. Empty counts as unset: an empty
+ * ambient `COOLIFY_URL` must not hide a real `COOLIFY_BASE_URL` and skip every
+ * suite.
  */
 function pick(
   env: Record<string, string | undefined>,
   fromDotenv: Record<string, string>,
   names: readonly string[],
 ): Credential {
-  for (const name of names) {
-    const value = env[name];
-    if (value) {
-      return { value, source: name in fromDotenv ? `.env (${name})` : `shell (${name})` };
+  for (const fromFile of [true, false]) {
+    for (const name of names) {
+      const value = env[name];
+      if (value && name in fromDotenv === fromFile) {
+        return { value, source: fromFile ? `.env (${name})` : `shell (${name})` };
+      }
     }
   }
   return { source: names.join(' or ') + ' (not set)' };

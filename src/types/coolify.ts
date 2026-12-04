@@ -19,6 +19,12 @@
  */
 export type CoolifyConfig = {
   baseUrl: string;
+  /**
+   * Where a human opens the dashboard, when that differs from `baseUrl`
+   * (#342). A server in the Coolify docker network reaches the API at
+   * `http://coolify:8080`, which no browser can open.
+   */
+  uiUrl?: string;
   customHeaders?: Record<string, string>;
 } & (
   | { accessToken: string; accessTokenFile?: string }
@@ -141,6 +147,8 @@ export interface ClonedResourceSummary {
   environment_name?: string;
   message?: string;
   lookup_warning?: string;
+  /** Set when clone_volumes queued a background copy into the clone's volumes. */
+  volume_copy?: string;
 }
 
 // =============================================================================
@@ -451,6 +459,9 @@ export interface CreateApplicationPublicRequest {
   custom_docker_run_options?: string;
   custom_labels?: string;
   instant_deploy?: boolean;
+  is_preview_deployments_enabled?: boolean;
+  is_pr_deployments_public_enabled?: boolean;
+  preview_url_template?: string;
 }
 
 export interface CreateApplicationPrivateGHRequest extends Omit<
@@ -489,6 +500,9 @@ export interface CreateApplicationDockerfileRequest {
   custom_docker_run_options?: string;
   custom_labels?: string;
   instant_deploy?: boolean;
+  is_preview_deployments_enabled?: boolean;
+  is_pr_deployments_public_enabled?: boolean;
+  preview_url_template?: string;
 }
 
 export interface CreateApplicationDockerImageRequest {
@@ -521,6 +535,9 @@ export interface CreateApplicationDockerImageRequest {
   custom_docker_run_options?: string;
   custom_labels?: string;
   instant_deploy?: boolean;
+  is_preview_deployments_enabled?: boolean;
+  is_pr_deployments_public_enabled?: boolean;
+  preview_url_template?: string;
 }
 
 export interface CreateApplicationDockerComposeRequest {
@@ -591,6 +608,9 @@ export interface UpdateApplicationRequest {
   is_http_basic_auth_enabled?: boolean;
   http_basic_auth_username?: string;
   http_basic_auth_password?: string;
+  is_preview_deployments_enabled?: boolean;
+  is_pr_deployments_public_enabled?: boolean;
+  preview_url_template?: string;
 }
 
 export interface ApplicationActionResponse {
@@ -1123,6 +1143,13 @@ export interface DeployByTagRequest {
   force?: boolean;
 }
 
+/** `GET /applications/{uuid}/rollback-images` (Coolify 4.3+, #442). */
+export interface RollbackImages {
+  current: string | null;
+  /** Empty when Coolify could not inspect the server, not only when there are none. */
+  images?: Array<{ tag: string; created_at?: string; is_current?: boolean }>;
+}
+
 /**
  * Response from `GET /deploy?tag=|uuid=`. A tag can match multiple
  * applications, so Coolify returns one entry per triggered deployment.
@@ -1136,25 +1163,6 @@ export interface DeployTriggerResponse {
     resource_uuid?: string;
     deployment_uuid?: string;
   }>;
-}
-
-export interface RollbackImage {
-  tag: string;
-  created_at: string;
-  is_current: boolean;
-}
-
-export interface RollbackImagesResponse {
-  current: string | null;
-  images: RollbackImage[];
-}
-
-export interface RollbackApplicationRequest {
-  commit: string;
-}
-
-export interface RollbackApplicationResponse extends MessageResponse {
-  deployment_uuid: string;
 }
 
 // =============================================================================
@@ -1520,6 +1528,8 @@ export interface StorageListResponse {
 export interface CreateStorageRequest {
   type: 'persistent' | 'file';
   mount_path: string;
+  /** Services only, and required there: the service application or database sub-resource. */
+  resource_uuid?: string;
   name?: string;
   host_path?: string;
   content?: string;

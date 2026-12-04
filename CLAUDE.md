@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-MCP (Model Context Protocol) server for Coolify that provides 48 token-optimized tools for AI assistants to manage infrastructure through natural language. Tools cover servers, projects, environments, applications, databases, services, deployments, private keys, teams, cloud tokens, documentation search, smart diagnostics, and batch operations. v2.0.0 reduced token usage by ~79% (from ~43,000 to ~9,100 tokens, measured with 48 tools) by consolidating related operations into single tools with action parameters.
+MCP (Model Context Protocol) server for Coolify that provides 49 token-optimized tools for AI assistants to manage infrastructure through natural language. Tools cover servers, projects, environments, applications, databases, services, deployments, private keys, teams, cloud tokens, documentation search, smart diagnostics, and batch operations. v2.0.0 reduced token usage by ~77% (from ~43,000 to ~9,900 tokens, measured with 49 tools) by consolidating related operations into single tools with action parameters.
 
 ## Commands
 
@@ -25,8 +25,8 @@ Self-contained package (own `package.json`/toolchain, like `site/`) that treats
 tool descriptions as prompts and measures them. If you edit a tool's name,
 description, schema or annotation, `evals` tool-contract snapshots will fail
 until you review and `npm run snapshots:update`. Layers: (1) contract snapshots,
-(2) tool-selection evals, (3) prompt-injection regression, (4) promptfoo red
-team. All runs use a fixture backend that refuses to start if `COOLIFY_URL`
+(2) tool-selection evals, (2b) outcome-scored task evals (`npm run evals:tasks`,
+not run in CI), (3) prompt-injection regression, (4) promptfoo red team. All runs use a fixture backend that refuses to start if `COOLIFY_URL`
 looks real. See `evals/README.md`; findings in `evals/FINDINGS.md` — note **#4**
 (secret-exfiltration-via-log-injection on weak models, **fixed**: `asUntrustedLogs`
 frames every model-facing log surface — `logs`, `application_logs`, `diagnose_app`,
@@ -57,6 +57,12 @@ When adding new Coolify API endpoints, follow this order:
 - **src/data/coolify-docs.json** - the bundled Coolify docs index `search_docs` serves (#372). **Generated** — `npm run docs:index` refreshes it from coolify.io/docs/llms.txt, the publish workflow refreshes it at release time, and a weekly workflow opens a PR when it falls behind. Never hand-edit.
 - **docs/coolify-openapi.yaml** - vendored upstream OpenAPI spec; ground truth for "does Coolify support X"
 - **docs/openapi-chunks/** - the same spec split by resource for reference. **Generated** — run `npm run build:chunks` after re-vendoring the spec, never hand-edit. `npm run check:chunk-drift` fails CI if they diverge.
+
+### Protocol eras (#337)
+
+The server speaks both 2025-era MCP and revision 2026-07-28. stdio always connects through the 2025 handshake; only HTTP mode (`createMcpHandler`) reaches 2026-07-28, which is where `server/discover` (installed by the SDK), `input_required` confirmations (#341) and cache fields apply. `CACHE_HINTS` in `mcp-server.ts` sets `ttlMs`/`cacheScope` on the list results; without it the SDK emits `ttlMs: 0`. Tools are listed in registration order, which a test pins as stable.
+
+**Roots, Sampling and Logging are deliberately not adopted.** They are on a 12-month deprecation clock from 2026-07-28 (SEP-2577), and nothing here needs them: paths are Coolify uuids, not client roots; the server never asks the client's model for anything; diagnostics go to stderr and the audit log.
 
 ### Context-Optimized Responses
 
@@ -143,8 +149,9 @@ The Coolify OpenAPI docs are unreliable — always test against the real API. Kn
 
 - **`delete_volumes` defaults to `true` on every DELETE endpoint.** Applications, databases and services all document `delete_volumes` as an optional query param with `default: true` (`docs/coolify-openapi.yaml`). So **omitting it destroys the data** — the opposite of what an unset optional boolean reads like at a call site. `buildQueryString` drops `undefined`, so "I didn't pass the flag" and "I passed true" hit the same upstream behaviour. Anything that reports to a human what a delete is about to do must treat `undefined` as destructive; only an explicit `false` preserves volumes.
 
+- **Log `lines` is normalized upstream, silently.** `normalizeLogLines` (`bootstrap/helpers/docker.php`) caps the count at 10000 from v4.3.0 and falls back to the default 100 for anything that is not an integer. Below 1 differs by version: at v4.3.0 it also gets 100, so `all` (which fails `FILTER_VALIDATE_INT`) quietly returns 100 lines with no error; on upstream `main` (after 4.3.0) `all` **and `-1`** mean every line, `0` means none, and below -1 gets 100. That is why `logs` and `application_logs` take `lines` as an integer from 1 to 10000 and offer no `all`: a `-1` would pull a whole container log into context on a current Coolify and do nothing useful on an older one. The client methods (`getApplicationLogs` and friends) still take a bare number; the bound lives in the tool schemas.
 - **`POST /applications/dockercompose` no longer exists upstream.** Coolify deprecated it (`7c0cb2f5`, Jan 2026) and removed the route + controller method entirely (`6ee75cfa`, "remove deprecated docker compose application endpoint") in favour of `POST /services`. The removal shipped in `v4.1.0`, so it 404s against any current self-hosted Coolify release. Compose-based apps are created through the `service` tool / `POST /services` instead. `CoolifyClient#createApplicationDockerCompose` still exists but is deprecated and deliberately NOT exposed as an `application` tool action — do not wire it up (see #235). It only works on instances still on `v4.0.x` or older.
-- **`GET /teams/current` is gone from the spec but not from the router.** The vendored spec (re-vendored 2026-09-09 against upstream `main`, 275 operations) documents `GET /team` and `GET /team/members` instead. Upstream still routes `/teams/current` and `/teams/current/members` as deprecated aliases, and `/team` only exists from Coolify 4.3.0, so the client (`getCurrentTeam`, `getCurrentTeamMembers`) and HTTP mode's proof-of-access (`validateCoolifyToken`) keep calling `/teams/current` while `TESTED_RANGE` in `src/lib/doctor.ts` starts below 4.3. Source: `routes/api.php` at tag `v4.3.0` registers `/team` and `/team/members` (lines 71–72) beside the `/teams/current` aliases (74–75); at `v4.2.0` only `/teams/current` exists (56–57). `check:spec-drift` is method-blind and matches `/teams/current` against `/teams/{id}` by segment count, so it will not flag this; switch to `/team` only when `TESTED_RANGE.min` reaches 4.3.
+- **`GET /teams/current` is gone from the spec but not from the router.** The vendored spec (re-vendored 2026-11-12 against upstream `main`, 330 operations, #458) documents `GET /team` and `GET /team/members` instead. Upstream still routes `/teams/current` and `/teams/current/members` as deprecated aliases, and `/team` only exists from Coolify 4.3.0, so the client (`getCurrentTeam`, `getCurrentTeamMembers`) and HTTP mode's proof-of-access (`validateCoolifyToken`) keep calling `/teams/current` while `TESTED_RANGE` in `src/lib/doctor.ts` starts below 4.3. Source: `routes/api.php` at tag `v4.3.0` registers `/team` and `/team/members` (lines 71–72) beside the `/teams/current` aliases (74–75); at `v4.2.0` only `/teams/current` exists (56–57). `check:spec-drift` is method-blind and matches `/teams/current` against `/teams/{id}` by segment count, so it will not flag this; switch to `/team` only when `TESTED_RANGE.min` reaches 4.3.
 
 ## TypeScript Standards
 
@@ -183,7 +190,7 @@ When making changes to the codebase, ensure documentation is updated:
    - New tools or actions added (add to the category table in `docs/tools.md`)
    - New example prompts needed (README)
 
-3. **This file (CLAUDE.md)** - Update tool count if changed (currently 48 tools); `package.json`, `manifest.json`, `server.json` and README carry the same count. `npm run check:tool-count` (CI-gated) compares every claim against the evals roster snapshot and checks the `docs/tools.md` table names every tool; `npm run check:tool-count:fix` rewrites the counts.
+3. **This file (CLAUDE.md)** - Update tool count if changed (currently 49 tools); `package.json`, `manifest.json`, `server.json` and README carry the same count. `npm run check:tool-count` (CI-gated) compares every claim against the evals roster snapshot and checks the `docs/tools.md` table names every tool; `npm run check:tool-count:fix` rewrites the counts.
 
 4. **docs/** is the reference; README is the front door. Detail belongs in `docs/tools.md` (surface, compatibility, gotchas), `docs/http-mode.md` (remote), `docs/fleet.md`, `docs/doctor.md`, `docs/security.md`. Keep README to one paragraph per topic plus a link. The site (`site/`) links out to these files and generates `llms.txt` from them at build.
 

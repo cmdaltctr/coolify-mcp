@@ -65,10 +65,10 @@ describeIf(hasCredentials)('dev-agent primitives (live, read-only)', () => {
     const apps = await client.listApplications();
     if (apps.length === 0) return;
 
-    const result = await client.listApplicationRollbackImages(apps[0].uuid);
-    expect(Array.isArray(result.images)).toBe(true);
+    const result = await client.listRollbackImages(apps[0].uuid);
+    expect(result.images === undefined || Array.isArray(result.images)).toBe(true);
     expect(result.current === null || typeof result.current === 'string').toBe(true);
-    for (const image of result.images) {
+    for (const image of result.images ?? []) {
       expect(typeof image.tag).toBe('string');
       expect(typeof image.is_current).toBe('boolean');
     }

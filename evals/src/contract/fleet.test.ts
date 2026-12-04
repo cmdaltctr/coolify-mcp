@@ -84,11 +84,11 @@ describe('fleet tool contract', () => {
     // Unlike that one, this ceiling is a plain growth alarm, not a figure
     // coupled to anything published — the fleet number is not advertised in
     // the docs, so there is nothing for it to drift away from. Measured at
-    // ~9,914 when this was last moved (clone, destinations and shared_env
-    // added). Raise it deliberately, and only after checking the
+    // ~10,695 when this was last moved (upstream v3.10.1 merged on top of
+    // clone, destinations and shared_env). Raise it deliberately, and only after checking the
     // single-instance gate is still the binding one.
     const chars = JSON.stringify(ctx.toolInfo).length;
-    expect(chars / 4).toBeLessThan(10100);
+    expect(chars / 4).toBeLessThan(10800);
   });
 });
 

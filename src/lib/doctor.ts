@@ -18,8 +18,17 @@
  */
 
 import { readFileSync, statSync } from 'node:fs';
-import { checkStartupConfig, mergeCfAccessHeaders, type Transport } from './startup-check.js';
-import { isRoutingCatchAllBody } from './api-shape.js';
+import {
+  checkInstanceEntries,
+  checkSingleInstanceConfig,
+  mergeCfAccessHeaders,
+  type Transport,
+} from './startup-check.js';
+import {
+  isCloudflareAccessRedirect,
+  isRoutingCatchAllBody,
+  REDIRECT_STATUSES,
+} from './api-shape.js';
 import { TESTED_RANGE } from './tested-range.js';
 
 export type DoctorStatus = 'pass' | 'warn' | 'fail' | 'skipped' | 'inconclusive';
@@ -220,7 +229,7 @@ async function checkInstance(
   // states and the whole point of doctor is not to conflate them.
   const tokenSource = describeTokenSource(instance);
   if (tokenSource.problem) configProblems.push(tokenSource.problem);
-  const shape = checkStartupConfig(env, transport);
+  const shape = checkSingleInstanceConfig(env, transport);
   configProblems.push(...shape.errors);
   if (configProblems.length > 0) {
     checks.push({
@@ -257,8 +266,14 @@ async function checkInstance(
       });
       const ms = Date.now() - started;
       const location = response.headers.get('location') ?? '';
-      if (response.status >= 300 && response.status < 400) {
-        if (location.includes('cloudflareaccess.com')) {
+      if (REDIRECT_STATUSES.has(response.status)) {
+        let target: URL | undefined;
+        try {
+          target = new URL(location, instance.baseUrl);
+        } catch {
+          target = undefined;
+        }
+        if (target && isCloudflareAccessRedirect(target)) {
           checks.push({
             check: 'reachability',
             status: 'fail',
@@ -266,13 +281,13 @@ async function checkInstance(
             fix: 'Set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET (an Access service token), or point COOLIFY_BASE_URL at the internal address — see docs/http-mode.md',
           });
         } else {
+          // Tool calls refuse redirects (#453), so this is a failure, not a hop.
           checks.push({
             check: 'reachability',
-            status: 'warn',
-            detail: `COOLIFY_BASE_URL answers with a redirect (HTTP ${response.status})`,
-            fix: 'Set COOLIFY_BASE_URL to the final URL so every API call skips the hop',
+            status: 'fail',
+            detail: `COOLIFY_BASE_URL answers with a redirect (HTTP ${response.status}), and tool calls refuse redirects`,
+            fix: 'Set COOLIFY_BASE_URL to the address that answers directly (https:// if it redirects from http://)',
           });
-          reachable = true;
         }
       } else {
         reachable = true;
@@ -503,6 +518,27 @@ export async function runDoctor(
       ...(major >= 20 ? {} : { fix: 'coolify-mcp is tested on Node 20+' }),
     },
   ];
+  // COOLIFY_INSTANCES entries (#383), on a line of their own so a bad entry
+  // does not fail the default instance's config check.
+  if (env.COOLIFY_INSTANCES) {
+    const fleet = checkInstanceEntries(env.COOLIFY_INSTANCES);
+    checks.push(
+      fleet.errors.length > 0
+        ? {
+            check: 'fleet-config',
+            status: 'fail',
+            detail: fleet.errors.join('; '),
+            fix: 'Fix the COOLIFY_INSTANCES entries above, then run doctor again',
+          }
+        : fleet.warnings.length > 0
+          ? { check: 'fleet-config', status: 'warn', detail: fleet.warnings.join('; ') }
+          : {
+              check: 'fleet-config',
+              status: 'pass',
+              detail: 'COOLIFY_INSTANCES entries well-formed',
+            },
+    );
+  }
 
   // A diagnostic exists to *confirm* things: an inconclusive check means it
   // could not, so it is not a green run. Warnings don't gate — "outside the

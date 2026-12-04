@@ -15,6 +15,7 @@ the table below misses a tool the roster has.
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Infrastructure**   | `get_infrastructure_overview`, `get_mcp_version`, `get_version`, `system` (health, list_resources, enable/disable API; enable needs Coolify v4.4 or older)                                                       |
 | **Diagnostics**      | `diagnose_app`, `diagnose_server`, `find_issues`                                                                                                                                                                 |
+| **Links**            | `coolify_url` (dashboard URL for an application, database, service, deployment, server, project, environment or private key)                                                                                     |
 | **Batch Operations** | `restart_project_apps`, `bulk_env_update`, `stop_all_apps`, `redeploy_project`                                                                                                                                   |
 | **Servers**          | `list_servers`, `get_server`, `validate_server`, `server_resources`, `server_domains`, `list_destinations`, `destinations` (get, create, delete a Docker network destination, Coolify v4.2+; rename needs v4.3+) |
 | **Projects**         | `projects` (list, get, create, update, delete via action param)                                                                                                                                                  |
@@ -29,7 +30,7 @@ the table below misses a tool the roster has.
 | **Env Vars**         | `env_vars` (CRUD + bulk_update for application, service, and database env vars), `shared_env` (CRUD for inherited team, project, environment and server variables)                                               |
 | **Storages**         | `storages` (list, create, update, delete persistent/file storages for apps, databases, services; `backup_set`/`backup_delete`/`backup_run` scheduled volume backups, Coolify v4.2+)                              |
 | **Scheduled Tasks**  | `scheduled_tasks` (list, create, update, delete, list_executions, run_once for apps and services; run_once uses Coolify's execute-now route when present)                                                        |
-| **Deployments**      | `list_deployments`, `deploy` (incl. wait-to-terminal-status), `deployment` (get, cancel, list_for_app, rollback_images, rollback)                                                                                |
+| **Deployments**      | `list_deployments`, `deploy` (incl. wait-to-terminal-status, `pr` preview redeploy and `rollback_to`), `deployment` (get, cancel, list_for_app, rollback_images)                                                 |
 | **Private Keys**     | `private_keys` (list, get, create, update, delete via action param)                                                                                                                                              |
 | **GitHub Apps**      | `github_apps` (list, get, create, update, delete, list_repos, list_branches)                                                                                                                                     |
 | **Teams**            | `teams` (list, get, get_members, get_current, get_current_members)                                                                                                                                               |
@@ -44,7 +45,7 @@ appears. Single-instance installs never see either.
 ## How the surface is shaped
 
 - **Consolidated by action.** Related operations share one tool with an
-  `action` parameter, so the whole tool list costs roughly 9,100 tokens
+  `action` parameter, so the whole tool list costs roughly 9,900 tokens
   instead of the 43,000 a tool-per-endpoint design cost in v1. The server
   should not eat your context window before you have asked anything.
 - **Summaries by default.** `list_*` tools return `uuid`/`name`/`status`
@@ -89,8 +90,8 @@ Some tools need a newer Coolify than the rest of the surface. On an older
 instance their routes do not exist, and the error names the version:
 
 - **v4.2+:** `list_destinations`, and `destinations` get, create and delete.
-- **v4.3+:** `clone`, `shared_env`, `deployment` rollback_images and
-  rollback, and `destinations` update (rename).
+- **v4.3+:** `clone`, `shared_env`, `deployment` rollback_images, `deploy`
+  rollback_to, and `destinations` update (rename).
 
 `scheduled_tasks` run_once works on every version. On v4.3+ it runs the
 command once through Coolify's execute-now route. On older versions that
@@ -144,6 +145,25 @@ otherwise odd-looking behaviour.
   Project filtering goes through the project's environment ids; server counts
   go through `destination.server_id` (and Coolify's built-in localhost server
   is id `0`, which is falsy).
+- **Coolify creates every application with preview deployments off.** A PR
+  webhook then answers "Preview deployments disabled." and builds nothing.
+  Set `is_preview_deployments_enabled: true` on `application` create or
+  update (Coolify 4.2+); `preview_url_template` needs 4.3+.
+- **`deploy` with `pr` redeploys a preview Coolify already has.** GitHub's
+  webhook creates each pull request's first preview (turn previews on with
+  `is_preview_deployments_enabled`). With no preview for that PR, Coolify
+  answers 200 with "Pull request N not found for this resource." and no
+  `deployment_uuid`, so nothing is queued. `pr` needs an application uuid, not
+  a tag.
+- **`storages` `host_path` stops working at Coolify 4.3.22.** Upstream removed
+  host paths from storage configuration (coollabsio/coolify `128939b0`), and
+  from 4.3.22 the storage create and update endpoints answer 422 "This field is
+  not allowed." when it is sent. It still works on 4.3.21 and earlier.
+- **Rollback needs Coolify 4.3 and an image that is still on the server.**
+  `deployment` `rollback_images` lists the tags; `deploy` with `rollback_to`
+  queues the rollback and checks the tag against that list first. An empty list
+  means Coolify could not inspect the server, not that there are no images, so
+  it does not block. Before 4.3, roll back by deploying an older commit.
 - **Compose-based applications are services.** `POST /applications/dockercompose`
   was removed upstream in v4.1.0; use the `service` tool.
 

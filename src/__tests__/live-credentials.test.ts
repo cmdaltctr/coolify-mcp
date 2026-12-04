@@ -45,6 +45,18 @@ describe('resolveLiveCredentials', () => {
     expect(result.token.source).toBe('shell (COOLIFY_TOKEN)');
   });
 
+  it('lets .env win over the shell even when the shell uses the test-specific name', () => {
+    // dotenv override:true has already copied .env into the environment, so
+    // COOLIFY_BASE_URL here holds the .env value and COOLIFY_URL the shell's.
+    const fromDotenv = { COOLIFY_BASE_URL: 'https://dotenv.example', COOLIFY_ACCESS_TOKEN: 'dt' };
+    const env = { ...fromDotenv, COOLIFY_URL: 'https://shell.example', COOLIFY_TOKEN: 'st' };
+    const result = resolveLiveCredentials(env, fromDotenv);
+
+    expect(result.url.value).toBe('https://dotenv.example');
+    expect(result.url.source).toBe('.env (COOLIFY_BASE_URL)');
+    expect(result.token.value).toBe('dt');
+  });
+
   it('reports which names were looked for when nothing is set', () => {
     const result = resolveLiveCredentials({});
 

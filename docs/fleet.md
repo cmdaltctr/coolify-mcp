@@ -18,7 +18,9 @@ Add `COOLIFY_INSTANCES`, a JSON array, next to your existing config:
 ```
 
 Each entry is `{ "name", "url", "token" }` plus an optional
-`"headers": { "Key": "Value" }` for an auth proxy in front of that instance.
+`"headers": { "Key": "Value" }` for an auth proxy in front of that instance,
+and an optional `"ui_url"` for dashboard links when `url` is an internal
+address (the fleet form of `COOLIFY_UI_URL`).
 
 - **The default instance** is your `COOLIFY_BASE_URL` one, named `default`.
   If you set only `COOLIFY_INSTANCES`, the first entry is the default.
@@ -30,6 +32,14 @@ Each entry is `{ "name", "url", "token" }` plus an optional
   their own `headers`.
 - A malformed entry is a startup error that names the entry (`COOLIFY_INSTANCES[1]`)
   and the problem. Token values are never echoed.
+- Each entry gets the same startup checks as `COOLIFY_BASE_URL` and
+  `COOLIFY_ACCESS_TOKEN`. These stop startup: a `url` ending in `/api/v1`, a
+  token with leading whitespace or a line break, an unexpanded `${VAR}` in
+  `url`, `ui_url` or `token`, a header name that is not a valid HTTP header
+  name, and a header value with a line break. These are warnings: a `url`
+  ending in `/api`, and an internal `url` with no `ui_url`. A custom header
+  value may contain `${`, as a `--header` flag may. Every bad entry is reported
+  at once, and `doctor` shows them on a `fleet-config` line of their own.
 
 ## What changes with two or more instances
 
@@ -37,7 +47,9 @@ Each entry is `{ "name", "url", "token" }` plus an optional
   means the default. A wrong name is rejected with the list of valid names
   before anything is sent anywhere.
 - **`list_instances`** reports each instance's name, URL, default flag and
-  live Coolify version. Tokens are never shown.
+  live Coolify version, or why it could not get one (including "no answer
+  within 10 s"; it waits no longer than that for any instance). Tokens are
+  never shown.
 - **Every destructive confirmation names the instance**: "Stop all
   applications on instance staging?" Fat-fingering the wrong estate is the
   failure mode a second instance invents, so the prompt refuses to be

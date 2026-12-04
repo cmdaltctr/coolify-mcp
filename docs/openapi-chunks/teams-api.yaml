@@ -24,6 +24,44 @@ paths:
       security:
         -
           bearerAuth: []
+    patch:
+      tags:
+        - Teams
+      summary: 'Update authenticated team'
+      description: 'Update settings for the team bound to the API token.'
+      operationId: update-token-team
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              minProperties: 1
+              properties:
+                is_build_server_fallback_enabled:
+                  type: boolean
+                  description: 'Whether deployments can fall back to the deployment server when no usable dedicated build server is available.'
+                scan_images_on_new_servers:
+                  type: boolean
+                  description: 'Whether image scanning is turned on for servers added to the team from now on.'
+              type: object
+      responses:
+        '200':
+          description: 'Updated team.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Team'
+        '401':
+          $ref: '#/components/responses/401'
+        '400':
+          $ref: '#/components/responses/400'
+        '403':
+          description: Forbidden.
+        '422':
+          $ref: '#/components/responses/422'
+      security:
+        -
+          bearerAuth: []
   /team/envs:
     get:
       tags:
@@ -50,22 +88,7 @@ paths:
         content:
           application/json:
             schema:
-              required:
-                - key
-              properties:
-                key:
-                  type: string
-                value:
-                  type: [string, 'null']
-                is_literal:
-                  type: boolean
-                is_multiline:
-                  type: boolean
-                is_shown_once:
-                  type: boolean
-                comment:
-                  type: [string, 'null']
-              type: object
+              $ref: '#/components/schemas/SharedEnvironmentVariableCreateRequest'
       responses:
         '201':
           description: 'Environment variable created.'
@@ -117,6 +140,12 @@ paths:
           required: true
           schema:
             type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SharedEnvironmentVariableUpdateRequest'
       responses:
         '200':
           description: 'Environment variable updated.'

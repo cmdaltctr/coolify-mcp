@@ -1,9 +1,9 @@
 {
   "name": "@masonator/coolify-mcp",
   "scope": "@masonator",
-  "version": "3.5.0",
+  "version": "3.10.1",
   "mcpName": "io.github.StuMason/coolify",
-  "description": "MCP server for Coolify — 48 optimized tools for infrastructure management, diagnostics, and documentation search",
+  "description": "MCP server for Coolify — 49 optimized tools for infrastructure management, diagnostics, and documentation search",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -79,9 +79,9 @@
     "@modelcontextprotocol/client": "^2.4.0",
     "@types/jest": "^30.0.0",
     "@types/node": "^26.0.0",
-    "@typescript-eslint/eslint-plugin": "^8.51.0",
-    "@typescript-eslint/parser": "^8.51.0",
-    "dotenv": "^17.2.3",
+    "@typescript-eslint/eslint-plugin": "^8.71.0",
+    "@typescript-eslint/parser": "^8.71.0",
+    "dotenv": "^18.0.4",
     "eslint": "^10.0.0",
     "eslint-config-prettier": "^10.1.8",
     "globals": "^17.0.0",
@@ -89,12 +89,12 @@
     "jest": "^30.3.0",
     "jest-junit": "^17.0.0",
     "lint-staged": "^17.0.4",
-    "markdownlint-cli2": "^0.23.0",
+    "markdownlint-cli2": "^0.24.0",
     "prettier": "^3.5.3",
     "shx": "^0.4.0",
     "ts-jest": "^29.2.6",
     "typescript": "^5.8.2",
-    "typescript-eslint": "^8.51.0"
+    "typescript-eslint": "^8.71.0"
   },
   "engines": {
     "node": ">=20"

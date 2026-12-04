@@ -87,3 +87,7 @@ The branch was merged with `main` at `dc3d4bba` (102 commits ahead of the origin
 - **Version requirements.** Clone, rollback, shared env, destination rename and execute-now first appear in Coolify `v4.3.0` `routes/api.php`; destination get/list/create/delete in `v4.2.0`. A 404 from these routes now names the version.
 - **Counts.** 48 tools (upstream reached 45 meanwhile). The tool list costs about 9,100 tokens, up from 8,300; the published figure in `README.md` and `docs/tools.md` was updated to match.
 - **OpenAPI.** Upstream re-vendored the same spec independently (#387), so the merge keeps upstream's copy and chunks.
+
+## Addendum: 2026-12-04, sync with upstream v3.10.1
+
+Upstream shipped its own rollback (#442) while this branch was open: `deployment` `rollback_images` lists the tags, and `deploy` with `rollback_to` queues the rollback after checking the tag against that list. Point 2 above is superseded. The fork's `deployment` `rollback` action, its client methods and its types were removed, so there is one rollback path. The fork's clone, shared env, destination and execute-now routes now go through upstream's `pathSegment`, which refuses an identifier holding `/` or `\`. Counts: 49 tools, about 9,900 tokens.
