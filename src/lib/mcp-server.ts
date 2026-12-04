@@ -3111,11 +3111,11 @@ export class CoolifyMcpServer extends McpServer {
     // and service clone controllers). The API exposes no status for the job.
     const CLONE_VOLUME_COPY_NOTE: Record<CloneResource, string> = {
       application:
-        'Volume data is still copying in a background Coolify job. Coolify stopped the source application for the copy and queued a redeploy of it. Do not deploy the clone until the copy ends; check the source is running again with get_application.',
+        "Volume data is still copying in a background Coolify job. Coolify stopped the source application and queued its redeploy separately from the copy. Coolify's API reports no completion status for this copy, and the source's status is not proof it ended. Do not start the clone until someone confirms the copy finished (Coolify's queue, or the clone's volume on the server).",
       database:
-        'Volume data is still copying in a background Coolify job. Coolify stops the source database, copies each volume, then starts the source again. Do not start the clone until the source is running again (get_database).',
+        "Volume data is still copying in a background Coolify job. Coolify queued: stop the source database, copy each volume, start the source again. Coolify's API reports no completion status for this copy, and the source's status is not proof it ended. Do not start the clone until someone confirms the copy finished (Coolify's queue, or the clone's volume on the server).",
       service:
-        'Volume data is still copying in a background Coolify job. Coolify stops the source service, copies each volume, then starts the source again. Do not start the clone until the source is running again (get_service).',
+        "Volume data is still copying in a background Coolify job. Coolify queued: stop the source service, copy each volume, start the source again. Coolify's API reports no completion status for this copy, and the source's status is not proof it ended. Do not start the clone until someone confirms the copy finished (Coolify's queue, or the clone's volume on the server).",
     };
     this.defineTool(
       'clone',
@@ -3129,7 +3129,7 @@ export class CoolifyMcpServer extends McpServer {
           .boolean()
           .optional()
           .describe(
-            'Copy persistent volume data (default false). Coolify stops the source and copies in a background job after this call returns; do not start the clone until the source is running again.',
+            'Copy persistent volume data (default false). Coolify stops the source and copies in a background job after this call returns, with no completion status in the API; do not start the clone until the copy is confirmed finished.',
           ),
       },
       async ({ resource, uuid, destination_uuid, name, clone_volumes }) => {

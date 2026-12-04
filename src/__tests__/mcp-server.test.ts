@@ -3581,6 +3581,10 @@ describe('dev-agent MCP tool handlers', () => {
 
       expect(parsed._actions.map((a) => a.tool)).not.toContain(startTool);
       expect(parsed.data.volume_copy).toContain('still copying');
+      // The source running again is not proof: an app's redeploy runs beside
+      // the copy job, and a source can read as running before its stop runs.
+      expect(parsed.data.volume_copy).toContain('no completion status');
+      expect(parsed.data.volume_copy).not.toContain('running again');
     },
   );
 
