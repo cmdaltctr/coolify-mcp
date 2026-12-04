@@ -69,6 +69,11 @@ COOLIFY_BASE_URL=http://coolify:8080
 
 A Coolify with no auth proxy in front can use its public URL.
 
+With an internal `COOLIFY_BASE_URL`, also set `COOLIFY_UI_URL` to the address
+you open the dashboard at (`https://coolify.example.com`). `coolify_url` builds
+dashboard links on it; without it they are built on the internal address and
+say so.
+
 ### Coolify behind Cloudflare Access
 
 If the internal-network route is not available (the MCP container runs on a
@@ -93,6 +98,12 @@ The pair rides on every request to `COOLIFY_BASE_URL` — tool calls and the
 authorize page's token validation alike — and on nothing else. Setting one
 variable without the other is a startup error. The secret is treated as a
 credential: never logged, never echoed.
+
+Requests to Coolify never follow a redirect. If Access (or anything else in
+front of Coolify) answers with one, the tool call fails with an error naming
+the host it pointed at, rather than returning the login page as a result or
+sending the service token on to another host. An `http://` base URL that
+redirects to `https://` fails the same way; use the `https://` address.
 
 One more Cloudflare Access warning while you are here: Access in front of
 the Coolify **dashboard** breaks Coolify's own websockets unless you exempt
@@ -180,24 +191,48 @@ internet-facing service.
 
 ## Configuration reference
 
-| Variable                  | Default                  | Purpose                                                |
-| ------------------------- | ------------------------ | ------------------------------------------------------ |
-| `MCP_TRANSPORT`           | stdio                    | `http` selects HTTP mode                               |
-| `COOLIFY_BASE_URL`        | required                 | The Coolify instance to manage                         |
-| `COOLIFY_ACCESS_TOKEN`    | required                 | The token the container acts with                      |
-| `MCP_PUBLIC_URL`          | required                 | Public https URL of this container                     |
-| `MCP_PORT` (or `PORT`)    | `8080`                   | Listen port                                            |
-| `MCP_HOST`                | all interfaces           | Listen address; `127.0.0.1` keeps it on loopback       |
-| `MCP_READONLY`            | `false`                  | Register only read-only tools                          |
-| `MCP_ACCESS_TOKEN_TTL`    | `3600`                   | Access token lifetime, seconds                         |
-| `MCP_REFRESH_TOKEN_TTL`   | `28800`                  | Refresh token lifetime, seconds                        |
-| `MCP_OAUTH_STATE_FILE`    | `/data/oauth-state.json` | OAuth state persistence                                |
-| `MCP_REQUEST_STATE_KEY`   | generated at startup     | HMAC key for confirmation state (>=32 bytes)           |
-| `MCP_ALLOW_INSECURE_HTTP` | unset                    | Local development only: allow a non-https public URL   |
-| `CF_ACCESS_CLIENT_ID`     | unset                    | Cloudflare Access service token id (pair required)     |
-| `CF_ACCESS_CLIENT_SECRET` | unset                    | Cloudflare Access service token secret (pair req.)     |
-| `COOLIFY_INSTANCES`       | unset                    | JSON array of extra instances ([fleet mode](fleet.md)) |
-| `COOLIFY_MCP_AUDIT`       | `on` in HTTP mode        | `off` disables the [audit log](#audit-log)             |
+| Variable                  | Default                  | Purpose                                                                             |
+| ------------------------- | ------------------------ | ----------------------------------------------------------------------------------- |
+| `MCP_TRANSPORT`           | stdio                    | `http` selects HTTP mode                                                            |
+| `COOLIFY_BASE_URL`        | required                 | The Coolify instance to manage                                                      |
+| `COOLIFY_ACCESS_TOKEN`    | required                 | The token the container acts with                                                   |
+| `COOLIFY_UI_URL`          | `COOLIFY_BASE_URL`       | Dashboard address for `coolify_url` links, when the API URL is internal             |
+| `MCP_PUBLIC_URL`          | required                 | Public https URL of this container                                                  |
+| `MCP_PORT` (or `PORT`)    | `8080`                   | Listen port                                                                         |
+| `MCP_HOST`                | all interfaces           | Listen address; `127.0.0.1` keeps it on loopback                                    |
+| `MCP_READONLY`            | `false`                  | Register only read-only tools                                                       |
+| `MCP_ACCESS_TOKEN_TTL`    | `3600`                   | Access token lifetime, seconds                                                      |
+| `MCP_REFRESH_TOKEN_TTL`   | `28800`                  | Refresh token lifetime, seconds                                                     |
+| `MCP_OAUTH_STATE_FILE`    | `/data/oauth-state.json` | OAuth state persistence; set it [outside a container](#running-outside-a-container) |
+| `MCP_REQUEST_STATE_KEY`   | generated at startup     | HMAC key for confirmation state (>=32 bytes)                                        |
+| `MCP_ALLOW_INSECURE_HTTP` | unset                    | Local development only: allow a non-https public URL                                |
+| `MCP_REDIRECT_HOSTS`      | unset (any host)         | Comma-separated hosts clients may redirect to; [hardening](#hardening-registration) |
+| `MCP_CLIENT_IP_HEADER`    | `X-Forwarded-For`        | Header your proxy sets to the caller's IP, e.g. `cf-connecting-ip`                  |
+| `CF_ACCESS_CLIENT_ID`     | unset                    | Cloudflare Access service token id (pair required)                                  |
+| `CF_ACCESS_CLIENT_SECRET` | unset                    | Cloudflare Access service token secret (pair req.)                                  |
+| `COOLIFY_INSTANCES`       | unset                    | JSON array of extra instances ([fleet mode](fleet.md))                              |
+| `COOLIFY_MCP_AUDIT`       | `on` in HTTP mode        | `off` disables the [audit log](#audit-log)                                          |
+
+### Hardening registration
+
+Client registration (`POST /register`) is open by default, because MCP clients
+register themselves the first time they connect. Anyone can register a client
+with any https redirect, so the consent page shows where approving sends
+access, next to the name the client chose for itself.
+
+On a server only you use, set `MCP_REDIRECT_HOSTS` to the clients you
+actually connect from. For claude.ai and Claude Desktop that is
+`claude.ai,claude.com`. Loopback redirects (Claude Code and other local
+clients) are always allowed, because a code sent there lands on the machine of
+the person who approved it. The list is exact hostnames, and it also applies
+to clients registered before it was set.
+
+Registration is rate limited per caller and to 30 an hour in total. A
+registered client nobody approves within a day is removed. The per-caller
+limits on registration, authorization and token exchange key on the first
+`X-Forwarded-For` hop, which the caller controls unless your proxy overwrites
+it. Behind Cloudflare, set `MCP_CLIENT_IP_HEADER=cf-connecting-ip`, and only
+if the origin is not reachable except through Cloudflare.
 
 ### Running outside a container
 
@@ -209,6 +244,18 @@ but the authorize page, registration and health endpoints answer anyone who
 can reach the port, and a process holding a Coolify token has no reason to be
 listening on a shared network. Set `MCP_HOST=127.0.0.1` (or `::1`) and the
 startup line confirms the address, e.g. `coolify-mcp http mode on 127.0.0.1:8080`.
+
+The OAuth state file needs the same treatment. Its default,
+`/data/oauth-state.json`, is a directory the image creates and mounts as a
+volume; on a workstation it does not exist, or belongs to root. Set
+`MCP_OAUTH_STATE_FILE` to a path your user can write, e.g.
+`MCP_OAUTH_STATE_FILE=./oauth-state.json`. The server checks this at startup
+and refuses to start otherwise, naming the path, so the failure cannot wait
+for the first client to register. Should the directory become unwritable
+while the server is running, a failed write logs one line, `/healthz`
+reports `"persistence": "degraded"` until a write succeeds again, and the
+server keeps serving from memory; what is lost is state across the next
+restart, not the running server.
 
 ### Running a fleet over HTTP
 
@@ -311,6 +358,17 @@ missing, so OAuth state dies with the container. Add it under Storages.
 - The test suite logs in through the full OAuth flow with the official MCP
   client SDK and runs an MCP session against this server. A change that
   breaks a real client fails CI before it ships.
+
+## Cache hints on protocol revision 2026-07-28
+
+Clients on this revision are told how long they may reuse list results. The
+tool, prompt and resource-template lists say five minutes: they only change when
+the server is upgraded, and because the revision has no sessions, that TTL is
+also the longest a client keeps an old tool list after an in-place upgrade or
+while replicas run different versions. `resources/list` names your applications
+and says one minute; a listing taken while an instance was unreachable is kept
+for that minute too. Resource reads are never cached. Every hint is `private`.
+2025-era clients see none of this.
 
 ## Confirmation state on protocol revision 2026-07-28
 

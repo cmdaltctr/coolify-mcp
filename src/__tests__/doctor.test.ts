@@ -53,6 +53,40 @@ function check(
 }
 
 describe('runDoctor', () => {
+  it('reports COOLIFY_INSTANCES entries on their own line, leaving the default instance alone (#383)', async () => {
+    const env = cleanEnv();
+    env.COOLIFY_INSTANCES = JSON.stringify([
+      { name: 'staging', url: 'https://staging.example.com/api/v1', token: 'x' },
+    ]);
+    const report = await runDoctor(env, healthyFetch() as unknown as FetchLike);
+    expect(check(report, 'config').status).toBe('pass');
+    // The default's token probe still runs: a bad fleet entry used to fail its config and skip it.
+    expect(check(report, 'token').status).toBe('pass');
+    expect(check(report, 'fleet-config').status).toBe('fail');
+    expect(check(report, 'fleet-config').detail).toContain(
+      'COOLIFY_INSTANCES[0] ("staging") url ends with /api/v1',
+    );
+    expect(report.ok).toBe(false);
+  });
+
+  it('passes a well-formed fleet, and has no fleet line without one', async () => {
+    const env = cleanEnv();
+    env.COOLIFY_INSTANCES = JSON.stringify([
+      { name: 'staging', url: 'https://staging.example.com', token: 'x' },
+    ]);
+    expect(
+      check(await runDoctor(env, healthyFetch() as unknown as FetchLike), 'fleet-config').status,
+    ).toBe('pass');
+    env.COOLIFY_INSTANCES = JSON.stringify([
+      { name: 'staging', url: 'http://coolify:8080', token: 'x' },
+    ]);
+    expect(
+      check(await runDoctor(env, healthyFetch() as unknown as FetchLike), 'fleet-config').status,
+    ).toBe('warn');
+    const single = await runDoctor(cleanEnv(), healthyFetch() as unknown as FetchLike);
+    expect(single.checks.map((c) => c.check)).not.toContain('fleet-config');
+  });
+
   it('passes everything against a healthy instance', async () => {
     const report = await runDoctor(cleanEnv(), healthyFetch() as unknown as FetchLike);
     expect(report.ok).toBe(true);
@@ -216,7 +250,30 @@ describe('runDoctor', () => {
     expect(check(report, 'token').status).toBe('skipped');
   });
 
-  it('treats a non-Cloudflare redirect as a warning and keeps probing', async () => {
+  it('classifies Access the way tool calls do: custom domain yes, a query naming it no (#453)', async () => {
+    const reachWith = async (location: string): Promise<string> => {
+      const fetchMock = healthyFetch();
+      const base = fetchMock.getMockImplementation()!;
+      let first = true;
+      fetchMock.mockImplementation(async (url: unknown, init?: unknown) => {
+        if (first) {
+          first = false;
+          return new Response(null, { status: 302, headers: { location } });
+        }
+        return base(url, init) as Promise<Response>;
+      });
+      const report = await runDoctor(cleanEnv(), fetchMock as unknown as FetchLike);
+      return check(report, 'reachability').detail ?? '';
+    };
+    expect(await reachWith('https://auth.example.com/cdn-cgi/access/login')).toContain(
+      'Cloudflare Access',
+    );
+    expect(await reachWith('https://evil.example/?next=cloudflareaccess.com')).not.toContain(
+      'Cloudflare Access',
+    );
+  });
+
+  it('fails a non-Cloudflare redirect, which tool calls refuse (#453)', async () => {
     const fetchMock = healthyFetch();
     const base = fetchMock.getMockImplementation()!;
     let first = true;
@@ -233,9 +290,10 @@ describe('runDoctor', () => {
     });
     const report = await runDoctor(cleanEnv(), fetchMock as unknown as FetchLike);
     const reach = check(report, 'reachability');
-    expect(reach.status).toBe('warn');
-    expect(reach.fix).toContain('final URL');
-    expect(check(report, 'token').status).toBe('pass');
+    expect(reach.status).toBe('fail');
+    expect(reach.fix).toContain('answers directly');
+    expect(check(report, 'token').status).toBe('skipped');
+    expect(report.ok).toBe(false);
   });
 
   it('skips reachability when the base URL is set but unusable', async () => {

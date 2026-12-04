@@ -16,17 +16,23 @@ does (`COOLIFY_BASE_URL`, `COOLIFY_ACCESS_TOKEN`, the `CF_ACCESS_*` pair) and
 honours the same `--header "Key: Value"` flags, so what it verifies is what
 the server will actually do.
 
+A tool error caused by something doctor checks (Coolify unreachable, or the
+token refused with 401 or 403) ends by pointing here. In HTTP mode that is a
+job for whoever runs the server: doctor checks the environment the server runs
+with.
+
 ## What it checks
 
-| Check          | What passes                                                                  | What it catches                                                                                                  |
-| -------------- | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `config`       | Both variables set, well-formed                                              | Unexpanded `${VAR}`, leading whitespace or control characters in the token, `/api/v1` on the base URL            |
-| `reachability` | Coolify answers, with response time                                          | DNS/TLS/connection failures; **Cloudflare Access interception**, named specifically when the wall is a 302 to it |
-| `token`        | Accepted by Coolify                                                          | 401 (bad token), 403 with the Member-role body (read-only role)                                                  |
-| `version`      | Coolify version inside the tested range                                      | An untested Coolify; reported as a warning, not a failure                                                        |
-| `abilities`    | Token grants `read` and `deploy`                                             | A token missing `deploy` (deploy tools will 403); abilities that exceed the team role                            |
-| `api-shape`    | The routing catch-all still has the shape the v4.2 method fallback relies on | An upstream change that would silently break pre-4.2 compatibility                                               |
-| `runtime`      | Node 20 or later                                                             | An older Node                                                                                                    |
+| Check          | What passes                                                                  | What it catches                                                                                                                                               |
+| -------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `config`       | Both variables set, well-formed                                              | Unexpanded `${VAR}`, leading whitespace or control characters in the token, `/api/v1` on the base URL                                                         |
+| `reachability` | Coolify answers, with response time                                          | DNS/TLS/connection failures; **Cloudflare Access interception**, named specifically when the wall is a 302 to it; any other redirect, which tool calls refuse |
+| `token`        | Accepted by Coolify                                                          | 401 (bad token), 403 with the Member-role body (read-only role)                                                                                               |
+| `version`      | Coolify version inside the tested range                                      | An untested Coolify; reported as a warning, not a failure                                                                                                     |
+| `abilities`    | Token grants `read` and `deploy`                                             | A token missing `deploy` (deploy tools will 403); abilities that exceed the team role                                                                         |
+| `api-shape`    | The routing catch-all still has the shape the v4.2 method fallback relies on | An upstream change that would silently break pre-4.2 compatibility                                                                                            |
+| `runtime`      | Node 20 or later                                                             | An older Node                                                                                                                                                 |
+| `fleet-config` | Every `COOLIFY_INSTANCES` entry well-formed (only shown when it is set)      | The `config` checks per entry, plus header names that are not valid; reported apart from the default's `config`                                               |
 
 Every probe is side-effect free. `read` is proven by the token check; `deploy`
 is probed through the ability-gated `GET /deploy` with no parameters, so no

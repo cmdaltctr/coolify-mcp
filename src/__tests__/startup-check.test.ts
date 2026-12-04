@@ -1,5 +1,14 @@
 import { describe, it, expect } from '@jest/globals';
-import { checkStartupConfig, cfAccessHeaders, mergeCfAccessHeaders } from '../lib/startup-check.js';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  checkStartupConfig,
+  cfAccessHeaders,
+  mergeCfAccessHeaders,
+  ensureStateFileWritable,
+  looksInternalBaseUrl,
+} from '../lib/startup-check.js';
 
 // A base env that passes every check, so each test breaks exactly one thing.
 const cleanEnv = (): NodeJS.ProcessEnv => ({
@@ -126,6 +135,16 @@ describe('checkStartupConfig', () => {
       env.COOLIFY_BASE_URL = `https://coolify.example.com${suffix}`;
       const { errors } = checkStartupConfig(env, 'http');
       expect(errors.some((e) => e.includes('/api/v1 itself'))).toBe(true);
+    }
+  });
+
+  it('errors when the base URL carries credentials, without echoing them', () => {
+    for (const userinfo of ['sentinel-user:sentinel-pass@', 'sentinel-user@']) {
+      const env = cleanEnv();
+      env.COOLIFY_BASE_URL = `https://${userinfo}coolify.example.com`;
+      const { errors } = checkStartupConfig(env, 'http');
+      expect(errors.some((e) => e.includes('user:password@'))).toBe(true);
+      expect(errors.join('\n')).not.toContain('sentinel');
     }
   });
 
@@ -263,5 +282,284 @@ describe('checkStartupConfig: the confirmation signing key (#341)', () => {
     // cause is useful, so the length check stands aside for it.
     expect(errors).toHaveLength(1);
     expect(errors[0]).not.toContain('32 bytes');
+  });
+});
+
+describe('ensureStateFileWritable (#417)', () => {
+  const scratch = (): string => mkdtempSync(join(tmpdir(), 'state-check-'));
+
+  // A path whose parent is a regular file. Every user gets ENOTDIR from it,
+  // root included, which makes it a portable stand-in for the report's
+  // root-owned /data on machines where the chmod case below cannot run.
+  const behindAFile = (dir: string): string => {
+    const blocker = join(dir, 'not-a-dir');
+    writeFileSync(blocker, '');
+    return join(blocker, 'state.json');
+  };
+
+  it('treats the empty path as in-memory and touches nothing', () => {
+    expect(ensureStateFileWritable('', false)).toBeUndefined();
+  });
+
+  it('passes a file in a directory this process can write', () => {
+    const dir = scratch();
+    try {
+      expect(ensureStateFileWritable(join(dir, 'state.json'), true)).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('creates a missing directory rather than objecting to it', () => {
+    // The write path has always created it on demand; the check must not be
+    // stricter than the thing it stands in for, or a first boot on a fresh
+    // volume would refuse to start.
+    const dir = scratch();
+    try {
+      const file = join(dir, 'nested', 'deeper', 'state.json');
+      expect(ensureStateFileWritable(file, true)).toBeUndefined();
+      expect(existsSync(join(dir, 'nested', 'deeper'))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a stale temp file this process cannot replace, which access(2) would pass', () => {
+    // Server run once as root and then as this user, say. The directory is
+    // writable, so an access check says yes; the write the provider actually
+    // performs says no. A directory in the temp file's place gives every
+    // user the same answer, root included.
+    const dir = scratch();
+    try {
+      const file = join(dir, 'state.json');
+      mkdirSync(`${file}.tmp`);
+      const problem = ensureStateFileWritable(file, true);
+      expect(problem).toContain('MCP_OAUTH_STATE_FILE points at');
+      expect(problem).toContain('EISDIR');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves nothing behind when the write succeeds', () => {
+    const dir = scratch();
+    try {
+      const file = join(dir, 'state.json');
+      expect(ensureStateFileWritable(file, true)).toBeUndefined();
+      expect(existsSync(`${file}.tmp`)).toBe(false);
+      expect(existsSync(file)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a directory that cannot be created, naming the variable and the path', () => {
+    const dir = scratch();
+    try {
+      const file = behindAFile(dir);
+      const problem = ensureStateFileWritable(file, true);
+      expect(problem).toContain('MCP_OAUTH_STATE_FILE points at');
+      expect(problem).toContain(file);
+      // Node reports a file in the way of a recursive mkdir as EEXIST on some
+      // versions and ENOTDIR on others; either is the errno the operator needs.
+      expect(problem).toMatch(/E(EXIST|NOTDIR)/);
+      // The operator typed this path. Telling them about the container image
+      // would be answering a question they did not ask.
+      expect(problem).not.toContain('container image');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('explains where the default comes from when nothing was configured', () => {
+    const dir = scratch();
+    try {
+      const file = behindAFile(dir);
+      const problem = ensureStateFileWritable(file, false);
+      expect(problem).toContain(`defaults to ${file}`);
+      expect(problem).toContain('container image');
+      expect(problem).toContain('MCP_OAUTH_STATE_FILE=');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // The report's actual shape: the directory exists and belongs to someone
+  // else. A recursive mkdir on an existing directory is a silent no-op, so
+  // only the access probe after it catches this. Root can write anywhere, so
+  // the case is unobservable as root and skipped rather than faked.
+  const asNonRoot = process.getuid?.() === 0 ? it.skip : it;
+  asNonRoot('refuses a directory that exists but cannot be written into', () => {
+    const dir = scratch();
+    const locked = join(dir, 'locked');
+    mkdirSync(locked);
+    chmodSync(locked, 0o500);
+    try {
+      const problem = ensureStateFileWritable(join(locked, 'state.json'), false);
+      expect(problem).toContain('EACCES');
+      expect(problem).toContain(locked);
+    } finally {
+      chmodSync(locked, 0o700);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('checkStartupConfig: dashboard links (#342)', () => {
+  it('rejects a COOLIFY_UI_URL that is not a URL', () => {
+    expect(checkStartupConfig({ COOLIFY_UI_URL: 'coolify.example.com' }, 'stdio').errors).toContain(
+      'COOLIFY_UI_URL must start with http:// or https://',
+    );
+  });
+
+  it('warns when the base URL is internal and no UI URL is set', () => {
+    const { warnings } = checkStartupConfig({ COOLIFY_BASE_URL: 'http://coolify:8080' }, 'http');
+    expect(warnings.join(' ')).toContain('COOLIFY_UI_URL');
+  });
+
+  it('says nothing for a public base URL, localhost, or an internal one with a UI URL set', () => {
+    for (const env of [
+      { COOLIFY_BASE_URL: 'https://coolify.example.com' },
+      { COOLIFY_BASE_URL: 'http://localhost:8000' },
+      { COOLIFY_BASE_URL: 'http://coolify:8080', COOLIFY_UI_URL: 'https://coolify.example.com' },
+    ]) {
+      expect(checkStartupConfig(env, 'http')).toEqual({ errors: [], warnings: [] });
+    }
+  });
+});
+
+describe('looksInternalBaseUrl (#342)', () => {
+  it.each([
+    ['http://coolify:8080', true],
+    ['http://localhost:8000', false],
+    ['http://10.0.0.5:8000', false],
+    ['https://coolify.example.com', false],
+    ['http://[::1]:8000', false],
+    ['not a url', false],
+  ])('%s → %s', (url, internal) => {
+    expect(looksInternalBaseUrl(url)).toBe(internal);
+  });
+});
+
+describe('checkStartupConfig: COOLIFY_INSTANCES entries (#383)', () => {
+  const TOKEN = '7|abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdef';
+  const fleet = (entries: unknown[]): NodeJS.ProcessEnv => ({
+    COOLIFY_INSTANCES: JSON.stringify(entries),
+  });
+  const entry = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+    name: 'staging',
+    url: 'https://staging.example.com',
+    token: TOKEN,
+    ...overrides,
+  });
+
+  it('passes clean entries with no errors or warnings', () => {
+    expect(checkStartupConfig(fleet([entry(), entry({ name: 'prod' })]), 'stdio')).toEqual({
+      errors: [],
+      warnings: [],
+    });
+  });
+
+  it('names the entry and the field for each single-instance check, never the value', () => {
+    const cases: Array<[Record<string, unknown>, 'errors' | 'warnings', string]> = [
+      [{ url: 'https://staging.example.com/api/v1' }, 'errors', 'url ends with /api/v1'],
+      [{ url: 'https://staging.example.com/api' }, 'warnings', 'url ends with /api'],
+      [
+        { url: 'https://u:p@staging.example.com' },
+        'errors',
+        'url contains a user name or password',
+      ],
+      [{ url: 'https://exa mple.com' }, 'errors', 'url is not a usable URL'],
+      [{ url: '${STAGING_URL}' }, 'errors', 'url contains an unexpanded'],
+      [{ token: ` ${TOKEN}` }, 'errors', 'token has leading whitespace'],
+      [
+        { token: `${TOKEN.slice(0, 10)}\n${TOKEN.slice(10)}` },
+        'errors',
+        'token contains a line break',
+      ],
+      [
+        { headers: { 'CF-Access-Client-Id': 'abc\ndef' } },
+        'errors',
+        'header "CF-Access-Client-Id" contains a line break',
+      ],
+      [{ ui_url: 'coolify.example.com' }, 'errors', 'ui_url must start with http'],
+      [
+        { url: 'http://coolify:8080' },
+        'warnings',
+        'url is an internal address and its ui_url is unset',
+      ],
+      [{ ui_url: 'https://${UI_HOST}' }, 'errors', 'ui_url contains an unexpanded'],
+      [
+        { headers: { 'X Custom': 'v' } },
+        'errors',
+        'has a header name that is not a valid HTTP header name',
+      ],
+    ];
+    for (const [overrides, kind, message] of cases) {
+      const result = checkStartupConfig(
+        fleet([entry({ name: 'prod' }), entry(overrides)]),
+        'stdio',
+      );
+      expect(result[kind]).toEqual([
+        expect.stringContaining(`COOLIFY_INSTANCES[1] ("staging") ${message}`),
+      ]);
+      expect(result[kind === 'errors' ? 'warnings' : 'errors']).toEqual([]);
+      expect(JSON.stringify(result)).not.toContain(TOKEN.slice(3));
+    }
+  });
+
+  it('reports every bad entry at once, not the first', () => {
+    const { errors } = checkStartupConfig(
+      fleet([
+        entry({ name: 'a', url: 'https://a.example.com/api/v1' }),
+        entry({ name: 'b', token: ` ${TOKEN}` }),
+      ]),
+      'stdio',
+    );
+    expect(errors).toEqual([
+      expect.stringContaining('COOLIFY_INSTANCES[0] ("a") url ends with /api/v1'),
+      expect.stringContaining('COOLIFY_INSTANCES[1] ("b") token has leading whitespace'),
+    ]);
+  });
+
+  it('a name the parser would refuse is not echoed', () => {
+    const { errors } = checkStartupConfig(
+      fleet([entry({ name: 'not a\nvalid name', url: 'https://a.example.com/api/v1' })]),
+      'stdio',
+    );
+    expect(errors).toEqual([expect.stringMatching(/^COOLIFY_INSTANCES\[0\] url ends with/)]);
+  });
+
+  it('a custom header value may contain ${, as a --header flag may', () => {
+    const env = fleet([entry({ headers: { 'X-Template': 'literal ${not-a-var}' } })]);
+    expect(checkStartupConfig(env, 'stdio')).toEqual({ errors: [], warnings: [] });
+  });
+
+  it('names an unexpanded COOLIFY_INSTANCES instead of leaving it to read as bad JSON', () => {
+    const { errors } = checkStartupConfig({ COOLIFY_INSTANCES: '${COOLIFY_INSTANCES}' }, 'stdio');
+    expect(errors).toEqual([expect.stringContaining('COOLIFY_INSTANCES contains an unexpanded')]);
+  });
+
+  it('skips fields of the wrong type, which the parser reports', () => {
+    for (const overrides of [{ name: 7 }, { headers: 'X-A: b' }, { headers: { 'X-A': 7 } }]) {
+      const result = checkStartupConfig(fleet([entry(overrides)]), 'stdio');
+      expect(result).toEqual({ errors: [], warnings: [] });
+    }
+  });
+
+  it('an internal url with ui_url set does not warn', () => {
+    const env = fleet([
+      entry({ url: 'http://coolify:8080', ui_url: 'https://coolify.example.com' }),
+    ]);
+    expect(checkStartupConfig(env, 'stdio').warnings).toEqual([]);
+  });
+
+  it('leaves JSON the parser rejects to the parser', () => {
+    for (const raw of ['not json', '{"name":"x"}', '[null, 3]', '[{"name":"x"}]']) {
+      expect(checkStartupConfig({ COOLIFY_INSTANCES: raw }, 'stdio')).toEqual({
+        errors: [],
+        warnings: [],
+      });
+    }
   });
 });

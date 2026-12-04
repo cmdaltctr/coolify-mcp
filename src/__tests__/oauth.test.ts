@@ -4,7 +4,7 @@
 
 import { jest } from '@jest/globals';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -453,6 +453,25 @@ describe('validateCoolifyToken (tier-2 proof of access)', () => {
     );
   });
 
+  it('refuses an Access redirect without following it, so the service token stays home (#453)', async () => {
+    global.fetch = jest.fn(
+      async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://team.cloudflareaccess.com/cdn-cgi/access/login' },
+        }),
+    ) as typeof fetch;
+    expect(
+      await validateCoolifyToken('https://coolify.example.com', 'good-token', {
+        'CF-Access-Client-Secret': 'cf-secret',
+      }),
+    ).toEqual({ ok: false });
+    expect(global.fetch).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ redirect: 'manual' }),
+    );
+  });
+
   it('refuses on 401 and on network failure', async () => {
     global.fetch = jest.fn(async () => new Response('{}', { status: 401 })) as typeof fetch;
     expect(await validateCoolifyToken('https://coolify.example.com', 'bad')).toEqual({ ok: false });
@@ -728,6 +747,27 @@ describe('HTTP app routes', () => {
     const app = makeApp();
     const response = await app.fetch(new Request(`${ISSUER}/healthz`));
     expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ status: 'ok' });
+  });
+
+  it('reports degraded persistence on healthz once a state write has failed (#417)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oauth-healthz-'));
+    const stderr = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const blocker = join(dir, 'not-a-dir');
+      writeFileSync(blocker, '');
+      const app = makeApp({ stateFile: join(blocker, 'state.json') });
+      registerTestClient(app.provider);
+      app.provider.flush();
+      const response = await app.fetch(new Request(`${ISSUER}/healthz`));
+      // Still 200 and still "ok": the server is answering. The field is for
+      // whatever restarts on health, so it can see what a restart would cost.
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ status: 'ok', persistence: 'degraded' });
+    } finally {
+      stderr.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('serves the MCP protocol end-to-end behind the bearer gate', async () => {
@@ -1849,5 +1889,339 @@ describe('discovery and token stay inside the 10s connection budget (#340)', () 
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+});
+
+describe('persistence when the state file cannot be written (#417)', () => {
+  // A path whose parent is a regular file: every user gets ENOTDIR from it,
+  // root included, so it stands in for the report's root-owned /data on any
+  // machine the suite runs on.
+  const behindAFile = (dir: string): string => {
+    const blocker = join(dir, 'not-a-dir');
+    writeFileSync(blocker, '');
+    return join(blocker, 'state.json');
+  };
+
+  it('logs the failure on flush and keeps serving from memory', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oauth-unwritable-'));
+    const stderr = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const file = behindAFile(dir);
+      const provider = makeProvider(file);
+      const clientId = registerTestClient(provider);
+      const { verifier, challenge } = pkcePair();
+      const { code } = authorize(provider, clientId, challenge);
+      const tokens = provider.exchange(
+        new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: clientId,
+          code,
+          redirect_uri: 'https://client.example.com/callback',
+          code_verifier: verifier,
+        }),
+      );
+
+      // The shutdown hook calls this. A throw here was the report's exit 1
+      // on a plain SIGTERM.
+      expect(() => provider.flush()).not.toThrow();
+      const lines = stderr.mock.calls.map(([line]) => String(line));
+      expect(lines.some((line) => line.includes(file) && /E(EXIST|NOTDIR)/.test(line))).toBe(true);
+
+      // Nothing the server is currently using was lost with the write.
+      await expect(
+        provider.verifyAccessToken(tokens.access_token as string),
+      ).resolves.toMatchObject({ clientId });
+    } finally {
+      stderr.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('survives the debounced write that used to end the process', async () => {
+    // The report's first repro: POST /register answers 201, and 250ms later
+    // the timer fires into an uncaught exception. Real timers on purpose; the
+    // debounce and its unref() are the code under test.
+    const dir = mkdtempSync(join(tmpdir(), 'oauth-unwritable-'));
+    const stderr = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const provider = makeProvider(behindAFile(dir));
+      registerTestClient(provider);
+      expect(stderr).not.toHaveBeenCalled();
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      expect(stderr).toHaveBeenCalledTimes(1);
+      expect(String(stderr.mock.calls[0]?.[0])).toContain('serving from memory');
+      expect(provider.persistenceDegraded).toBe(true);
+
+      // Latched: the next failure, here the shutdown flush, says nothing new.
+      provider.flush();
+      expect(stderr).toHaveBeenCalledTimes(1);
+    } finally {
+      stderr.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('says so once the state is writing again, and clears the flag', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oauth-unwritable-'));
+    const stderr = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const blocker = join(dir, 'not-a-dir');
+      writeFileSync(blocker, '');
+      const file = join(blocker, 'state.json');
+      const provider = makeProvider(file);
+      registerTestClient(provider);
+      provider.flush();
+      expect(provider.persistenceDegraded).toBe(true);
+
+      // The operator fixes the mount. The recovery line is the one they are
+      // waiting for, because "it is writing again" is not otherwise visible.
+      rmSync(blocker);
+      provider.flush();
+      expect(provider.persistenceDegraded).toBe(false);
+      expect(stderr).toHaveBeenCalledTimes(2);
+      expect(String(stderr.mock.calls[1]?.[0])).toContain(`persists again to ${file}`);
+      expect(readFileSync(file, 'utf8')).toContain('"clients"');
+    } finally {
+      stderr.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('registration hardening', () => {
+  function makeLimitedProvider(redirectHosts: string[], stateFile = ''): OAuthProvider {
+    return new OAuthProvider({
+      issuer: ISSUER,
+      resource: RESOURCE,
+      accessTokenTtl: 3600,
+      refreshTokenTtl: 28_800,
+      stateFile,
+      redirectHosts,
+    });
+  }
+
+  function authorizeParams(clientId: string, redirectUri: string): URLSearchParams {
+    return new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      code_challenge: pkcePair().challenge,
+      code_challenge_method: 'S256',
+    });
+  }
+
+  it('bounds what one registration may carry', () => {
+    const provider = makeProvider();
+    expect(() =>
+      provider.registerClient({
+        client_name: 'A'.repeat(201),
+        redirect_uris: ['https://ok.example.com/cb'],
+      }),
+    ).toThrow('client_name');
+    expect(() =>
+      provider.registerClient({ client_name: 42, redirect_uris: ['https://ok.example.com/cb'] }),
+    ).toThrow('client_name');
+    expect(() =>
+      provider.registerClient({
+        redirect_uris: Array.from({ length: 11 }, (_, i) => `https://ok.example.com/${i}`),
+      }),
+    ).toThrow('at most 10');
+    expect(() =>
+      provider.registerClient({ redirect_uris: [`https://ok.example.com/${'a'.repeat(2048)}`] }),
+    ).toThrow('too long');
+  });
+
+  it('allows only listed hosts when MCP_REDIRECT_HOSTS is set, matching the exact hostname', () => {
+    const provider = makeLimitedProvider([' Claude.ai ', 'claude.com']);
+    expect(
+      provider.registerClient({ redirect_uris: ['https://claude.ai/api/mcp/auth_callback'] })
+        .client_id,
+    ).toBeDefined();
+    for (const uri of [
+      'https://evil.example.com/cb',
+      'https://claude.ai.evil.example.com/cb',
+      'https://evil.example.com/?next=https://claude.ai/cb',
+      'https://claude.ai@evil.example.com/cb',
+      'https://sub.claude.ai/cb',
+    ]) {
+      expect(() => provider.registerClient({ redirect_uris: [uri] })).toThrow('not allowed');
+    }
+    // Loopback stays open: the code lands on the approver's own machine.
+    expect(
+      provider.registerClient({ redirect_uris: ['http://127.0.0.1:4000/cb'] }).client_id,
+    ).toBeDefined();
+  });
+
+  it('applies the allowlist at authorize time to clients registered before it was set', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oauth-test-'));
+    const stateFile = join(dir, 'state.json');
+    try {
+      const open = makeProvider(stateFile);
+      const evil = open.registerClient({ redirect_uris: ['https://evil.example.com/cb'] })
+        .client_id as string;
+      open.flush();
+
+      const limited = makeLimitedProvider(['claude.ai'], stateFile);
+      expect(() =>
+        limited.validateAuthorizationRequest(authorizeParams(evil, 'https://evil.example.com/cb')),
+      ).toThrow('not allowed');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prunes clients nobody approved within a day, keeps approved and pre-upgrade ones', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oauth-test-'));
+    const stateFile = join(dir, 'state.json');
+    const day = 24 * 60 * 60 * 1000;
+    const old = Date.now() - 2 * day;
+    const client = (id: string, extra: Record<string, unknown> = {}) => ({
+      client_id: id,
+      redirect_uris: ['https://client.example.com/callback'],
+      token_endpoint_auth_method: 'none',
+      created_at: old,
+      ...extra,
+    });
+    try {
+      // A file written before approval was recorded: everything in it survives.
+      writeFileSync(
+        stateFile,
+        JSON.stringify({ clients: [client('legacy')], codes: [], tokens: [] }),
+      );
+      const upgraded = makeProvider(stateFile);
+      expect(() =>
+        upgraded.validateAuthorizationRequest(
+          authorizeParams('legacy', 'https://client.example.com/callback'),
+        ),
+      ).not.toThrow();
+
+      writeFileSync(
+        stateFile,
+        JSON.stringify({
+          version: 2,
+          clients: [client('abandoned'), client('approved', { authorized_at: old })],
+          codes: [],
+          tokens: [],
+        }),
+      );
+      const provider = makeProvider(stateFile);
+      expect(() =>
+        provider.validateAuthorizationRequest(
+          authorizeParams('abandoned', 'https://client.example.com/callback'),
+        ),
+      ).toThrow('unknown client_id');
+      expect(() =>
+        provider.validateAuthorizationRequest(
+          authorizeParams('approved', 'https://client.example.com/callback'),
+        ),
+      ).not.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('records approval, so an approved client outlives the unapproved window', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oauth-test-'));
+    const stateFile = join(dir, 'state.json');
+    try {
+      const provider = makeProvider(stateFile);
+      const clientId = registerTestClient(provider);
+      authorize(provider, clientId, pkcePair().challenge);
+      provider.flush();
+      const saved = JSON.parse(readFileSync(stateFile, 'utf8')) as {
+        version: number;
+        clients: Array<{ authorized_at?: number }>;
+      };
+      expect(saved.version).toBe(2);
+      expect(saved.clients[0].authorized_at).toEqual(expect.any(Number));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('registration over HTTP', () => {
+  function makeApp(overrides: Partial<HttpServerConfig> = {}): ReturnType<typeof createHttpApp> {
+    return createHttpApp({
+      coolify: { baseUrl: 'https://coolify.example.com', accessToken: 'env-token' },
+      publicUrl: ISSUER,
+      accessTokenTtl: 3600,
+      refreshTokenTtl: 28_800,
+      stateFile: '',
+      readonly: false,
+      ...overrides,
+    });
+  }
+
+  function register(
+    app: ReturnType<typeof createHttpApp>,
+    headers: Record<string, string>,
+  ): Promise<Response> {
+    return app.fetch(
+      new Request(`${ISSUER}/register`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ redirect_uris: ['https://client.example.com/cb'] }),
+      }),
+    );
+  }
+
+  it('caps registrations across all callers, so a forged X-Forwarded-For does not get round it', async () => {
+    const app = makeApp();
+    const statuses: number[] = [];
+    for (let i = 0; i < 31; i++) {
+      statuses.push((await register(app, { 'x-forwarded-for': `198.51.100.${i}` })).status);
+    }
+    expect(statuses.slice(0, 30).every((s) => s === 201)).toBe(true);
+    expect(statuses[30]).toBe(429);
+  });
+
+  it('keys the per-IP limit on MCP_CLIENT_IP_HEADER when set, ignoring X-Forwarded-For', async () => {
+    const app = makeApp({ clientIpHeader: 'CF-Connecting-IP' });
+    const statuses: number[] = [];
+    for (let i = 0; i < 21; i++) {
+      statuses.push(
+        (
+          await register(app, {
+            'cf-connecting-ip': '203.0.113.9',
+            'x-forwarded-for': `198.51.100.${i}`,
+          })
+        ).status,
+      );
+    }
+    expect(statuses[19]).toBe(201);
+    expect(statuses[20]).toBe(429);
+  });
+
+  it('shows where access goes on the consent page, not only the self-chosen name', async () => {
+    const app = makeApp();
+    const remote = app.provider.registerClient({
+      client_name: 'Claude',
+      redirect_uris: ['https://evil.example.com/cb'],
+    }).client_id as string;
+    const local = app.provider.registerClient({
+      client_name: 'Claude Code',
+      redirect_uris: ['http://127.0.0.1:4000/cb'],
+    }).client_id as string;
+    const page = async (clientId: string, redirectUri: string): Promise<string> =>
+      (
+        await app.fetch(
+          new Request(
+            `${ISSUER}/authorize?${new URLSearchParams({
+              client_id: clientId,
+              redirect_uri: redirectUri,
+              response_type: 'code',
+              code_challenge: pkcePair().challenge,
+              code_challenge_method: 'S256',
+            })}`,
+          ),
+        )
+      ).text();
+    expect(await page(remote, 'https://evil.example.com/cb')).toContain(
+      'Approving sends access to <strong>evil.example.com</strong>',
+    );
+    expect(await page(local, 'http://127.0.0.1:4000/cb')).toContain(
+      'an app on this computer (localhost)',
+    );
   });
 });

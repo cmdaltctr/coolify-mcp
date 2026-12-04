@@ -7,6 +7,7 @@
  */
 import { createRequire } from 'module';
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
+import type { z } from 'zod';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import {
   CoolifyMcpServer,
@@ -143,6 +144,8 @@ describe('CoolifyMcpServer v2', () => {
       expect(typeof client.listDeployments).toBe('function');
       expect(typeof client.getDeployment).toBe('function');
       expect(typeof client.deployByTagOrUuid).toBe('function');
+      expect(typeof client.listRollbackImages).toBe('function');
+      expect(typeof client.rollbackApplication).toBe('function');
       expect(typeof client.listApplicationDeployments).toBe('function');
       expect(typeof client.cancelDeployment).toBe('function');
 
@@ -1081,6 +1084,81 @@ describe('CoolifyMcpServer v2', () => {
         expect.objectContaining({ custom_network_aliases: 'media-asr' }),
       );
     });
+
+    // #434: Coolify creates every app with previews off, and the schema used to
+    // strip these keys, so update sent an empty body and creates dropped them.
+    const previewSettings = {
+      is_preview_deployments_enabled: true,
+      is_pr_deployments_public_enabled: false,
+      preview_url_template: '{{pr_id}}.{{domain}}',
+    };
+
+    it('forwards preview settings through update on their own (#434)', async () => {
+      const spy = jest.spyOn(server['client'], 'updateApplication').mockResolvedValue({} as never);
+
+      await callApplication(server, { action: 'update', uuid: 'app-uuid', ...previewSettings });
+
+      expect(spy).toHaveBeenCalledWith('app-uuid', previewSettings);
+    });
+
+    it('keeps preview settings when the input schema parses the call (#434)', () => {
+      const tool = (
+        server as unknown as {
+          _registeredTools: Record<string, { inputSchema: z.ZodType }>;
+        }
+      )._registeredTools['application'];
+
+      const parsed = tool.inputSchema.parse({
+        action: 'update',
+        uuid: 'app-uuid',
+        ...previewSettings,
+      });
+
+      expect(parsed).toMatchObject(previewSettings);
+    });
+
+    it.each([
+      ['create_public', 'createApplicationPublic', baseCreatePublic],
+      [
+        'create_github',
+        'createApplicationPrivateGH',
+        { ...baseCreatePublic, action: 'create_github', github_app_uuid: 'gh-app' },
+      ],
+      [
+        'create_key',
+        'createApplicationPrivateKey',
+        { ...baseCreatePublic, action: 'create_key', private_key_uuid: 'key-uuid' },
+      ],
+      [
+        'create_dockerimage',
+        'createApplicationDockerImage',
+        {
+          action: 'create_dockerimage',
+          project_uuid: 'proj-uuid',
+          server_uuid: 'server-uuid',
+          docker_registry_image_name: 'nginx',
+          ports_exposes: '80',
+        },
+      ],
+      [
+        'create_dockerfile',
+        'createApplicationDockerfile',
+        {
+          action: 'create_dockerfile',
+          project_uuid: 'proj-uuid',
+          server_uuid: 'server-uuid',
+          dockerfile: 'FROM nginx',
+        },
+      ],
+    ] as const)('forwards preview settings in %s (#434)', async (_action, method, args) => {
+      const spy = jest
+        .spyOn(server['client'], method)
+        .mockResolvedValue({ uuid: 'app-1' } as never);
+
+      await callApplication(server, { ...args, ...previewSettings });
+
+      expect(spy).toHaveBeenCalledWith(expect.objectContaining(previewSettings));
+    });
   });
 
   describe('database tool handler', () => {
@@ -1484,6 +1562,23 @@ describe('CoolifyMcpServer v2', () => {
         },
       };
     }
+
+    it('lists rollback images for an application (#442)', async () => {
+      const spy = jest
+        .spyOn(server['client'], 'listRollbackImages')
+        .mockResolvedValue({ current: 'aaa', images: [{ tag: 'aaa' }] });
+
+      const result = (await callDeployment(server, {
+        action: 'rollback_images',
+        uuid: 'app-uuid',
+      })) as { content: Array<{ text: string }> };
+
+      expect(spy).toHaveBeenCalledWith('app-uuid');
+      expect(JSON.parse(result.content[0].text)).toEqual({
+        current: 'aaa',
+        images: [{ tag: 'aaa' }],
+      });
+    });
 
     it('returns essential fields + logs only, no leaked secrets or nested graphs', async () => {
       mockFetch.mockResolvedValueOnce(mockJsonResponse(rawDeploymentWithSecrets(5)));
@@ -2015,13 +2110,121 @@ describe('CoolifyMcpServer v2', () => {
         content: Array<{ text: string }>;
       };
 
-      expect(spy).toHaveBeenCalledWith('my-tag', true);
+      expect(spy).toHaveBeenCalledWith('my-tag', true, undefined);
       expect(pollSpy).not.toHaveBeenCalled();
       const parsed = JSON.parse(result.content[0].text);
       expect(parsed.data).toEqual({ deployments: [{ deployment_uuid: 'dep-uuid' }] });
       expect(parsed._actions).toEqual([
         { tool: 'list_deployments', args: {}, hint: 'Check deployment status' },
       ]);
+    });
+
+    it('forwards pr on the no-wait path (#425)', async () => {
+      const spy = jest
+        .spyOn(server['client'], 'deployByTagOrUuid')
+        .mockResolvedValue({ deployments: [{ deployment_uuid: 'preview-dep' }] });
+
+      await callDeploy(server, { tag_or_uuid: 'xs0sgs4gog044s4k4c88kgsc', pr: 42 });
+
+      expect(spy).toHaveBeenCalledWith('xs0sgs4gog044s4k4c88kgsc', undefined, 42);
+    });
+
+    it('returns the pr-with-a-name refusal to the caller as an error (#425)', async () => {
+      const result = (await callDeploy(server, { tag_or_uuid: 'shop-frontend', pr: 42 })) as {
+        content: Array<{ text: string }>;
+      };
+
+      expect(result.content[0].text).toContain('"shop-frontend" reads as a tag or name');
+      expect(result.content[0].text).toContain('list_applications');
+    });
+
+    it('forwards pr and follows the preview deployment when waiting (#425)', async () => {
+      const spy = jest
+        .spyOn(server['client'], 'deployByTagOrUuid')
+        .mockResolvedValue({ deployments: [{ deployment_uuid: 'preview-dep' }] });
+      const getDeploymentSpy = jest
+        .spyOn(server['client'], 'getDeployment')
+        .mockResolvedValueOnce(
+          essentialDeployment({ deployment_uuid: 'preview-dep', status: 'finished' }) as never,
+        );
+
+      await callDeploy(server, {
+        tag_or_uuid: 'xs0sgs4gog044s4k4c88kgsc',
+        pr: 42,
+        wait: true,
+      });
+
+      expect(spy).toHaveBeenCalledWith('xs0sgs4gog044s4k4c88kgsc', undefined, 42);
+      expect(getDeploymentSpy).toHaveBeenCalledWith('preview-dep');
+    });
+
+    it('passes the "Pull request not found" answer through when no preview exists (#425)', async () => {
+      const notFound = {
+        deployments: [
+          {
+            message: 'Pull request 42 not found for this resource.',
+            resource_uuid: 'xs0sgs4gog044s4k4c88kgsc',
+          },
+        ],
+      };
+      jest.spyOn(server['client'], 'deployByTagOrUuid').mockResolvedValue(notFound);
+      const pollSpy = jest.spyOn(server['client'], 'getDeployment');
+
+      const result = (await callDeploy(server, {
+        tag_or_uuid: 'xs0sgs4gog044s4k4c88kgsc',
+        pr: 42,
+        wait: true,
+      })) as { content: Array<{ text: string }> };
+
+      expect(pollSpy).not.toHaveBeenCalled();
+      expect(JSON.parse(result.content[0].text).data).toEqual(notFound);
+    });
+
+    it('accepts force: false with rollback_to, since that is what a rollback does (#442)', async () => {
+      const spy = jest
+        .spyOn(server['client'], 'rollbackApplication')
+        .mockResolvedValue({ deployments: [] });
+      await callDeploy(server, {
+        tag_or_uuid: 'xs0sgs4gog044s4k4c88kgsc',
+        rollback_to: 'abc123',
+        force: false,
+      });
+      expect(spy).toHaveBeenCalledWith('xs0sgs4gog044s4k4c88kgsc', 'abc123');
+    });
+
+    it('refuses rollback_to together with pr or force (#442)', async () => {
+      const spy = jest.spyOn(server['client'], 'rollbackApplication');
+      for (const extra of [{ pr: 42 }, { force: true }]) {
+        const result = (await callDeploy(server, {
+          tag_or_uuid: 'xs0sgs4gog044s4k4c88kgsc',
+          rollback_to: 'abc123',
+          ...extra,
+        })) as { content: Array<{ text: string }> };
+        expect(result.content[0].text).toContain('takes neither pr nor force');
+      }
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it('rolls back and follows the rollback deployment when waiting (#442)', async () => {
+      const rollback = jest.spyOn(server['client'], 'rollbackApplication').mockResolvedValue({
+        deployments: [{ deployment_uuid: 'rollback-dep', resource_uuid: 'app' }],
+      });
+      const deploy = jest.spyOn(server['client'], 'deployByTagOrUuid');
+      const getDeploymentSpy = jest
+        .spyOn(server['client'], 'getDeployment')
+        .mockResolvedValueOnce(
+          essentialDeployment({ deployment_uuid: 'rollback-dep', status: 'finished' }) as never,
+        );
+
+      await callDeploy(server, {
+        tag_or_uuid: 'xs0sgs4gog044s4k4c88kgsc',
+        rollback_to: 'abc123',
+        wait: true,
+      });
+
+      expect(rollback).toHaveBeenCalledWith('xs0sgs4gog044s4k4c88kgsc', 'abc123');
+      expect(deploy).not.toHaveBeenCalled();
+      expect(getDeploymentSpy).toHaveBeenCalledWith('rollback-dep');
     });
 
     it('wait: true polls until finished', async () => {
@@ -2384,6 +2587,7 @@ describe('tool annotations (#260)', () => {
     expect(readOnly).toEqual(
       [
         'application_logs',
+        'coolify_url',
         'diagnose_app',
         'diagnose_server',
         'find_issues',
@@ -2799,6 +3003,36 @@ describe('logs tool (#300)', () => {
     )._registeredTools['logs'];
     return tool.handler(args, {});
   };
+
+  it('refuses out-of-range or fractional lines before calling Coolify, and says the limit (#386)', async () => {
+    const spy = jest.spyOn(server['client'], 'getApplicationLogs').mockResolvedValue('app logs');
+    const client = new Client({ name: 'test', version: '0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const argsFor = (name: string, lines: number): Record<string, unknown> =>
+      name === 'logs' ? { resource: 'application', uuid: 'a', lines } : { uuid: 'a', lines };
+    // -1 is Coolify's alias for `all`, 10001 is past its silent cap, 0 is what
+    // "no logs, please" turns into.
+    for (const name of ['logs', 'application_logs']) {
+      for (const lines of [-1, 0, 10_001, 2.5]) {
+        const result = (await client.callTool({ name, arguments: argsFor(name, lines) })) as {
+          isError?: boolean;
+          content: Array<{ text: string }>;
+        };
+        expect(result.isError).toBe(true);
+        // The model recovers from the error text, so it has to name the bound
+        // that was broken rather than a generic "invalid arguments".
+        const bound = lines === 2.5 ? 'expected int' : lines > 1 ? '<=10000' : '>=1';
+        expect(result.content[0].text).toContain(`lines: `);
+        expect(result.content[0].text).toContain(bound);
+      }
+      for (const lines of [1, 10_000]) {
+        await client.callTool({ name, arguments: argsFor(name, lines) });
+      }
+    }
+    expect(spy.mock.calls.map((call) => call[1])).toEqual([1, 10_000, 1, 10_000]);
+    await client.close();
+  });
 
   it('routes to the application endpoint', async () => {
     const spy = jest.spyOn(server['client'], 'getApplicationLogs').mockResolvedValue('app logs');
@@ -3352,40 +3586,6 @@ describe('dev-agent MCP tool handlers', () => {
     ).toBe(false);
   });
 
-  it('lists rollback targets and queues rollback through deployment', async () => {
-    const targets = {
-      current: 'new-commit',
-      images: [{ tag: 'old-commit', created_at: '2026-08-01', is_current: false }],
-    };
-    jest.spyOn(server['client'], 'listApplicationRollbackImages').mockResolvedValue(targets);
-    jest
-      .spyOn(server['client'], 'rollbackApplication')
-      .mockResolvedValue({ message: 'queued', deployment_uuid: 'dep-uuid' });
-
-    const listed = await callTool('deployment', {
-      action: 'rollback_images',
-      uuid: 'app-uuid',
-    });
-    expect(JSON.parse(listed.content[0]!.text)).toEqual(targets);
-
-    const rolledBack = await callTool('deployment', {
-      action: 'rollback',
-      uuid: 'app-uuid',
-      commit: 'old-commit',
-    });
-    const parsed = JSON.parse(rolledBack.content[0]!.text) as {
-      data: { deployment_uuid: string };
-      _actions: Array<{ tool: string; args: Record<string, unknown> }>;
-    };
-    expect(parsed.data.deployment_uuid).toBe('dep-uuid');
-    expect(parsed._actions).toContainEqual(
-      expect.objectContaining({ tool: 'deployment', args: { action: 'cancel', uuid: 'dep-uuid' } }),
-    );
-
-    const missingCommit = await callTool('deployment', { action: 'rollback', uuid: 'app-uuid' });
-    expect(missingCommit.content[0]!.text).toBe('Error: commit required');
-  });
-
   it('routes shared environment actions to the requested scope', async () => {
     const variable = {
       id: 7,
@@ -3855,6 +4055,191 @@ describe('_actions never advertises a tool this server does not have (#390)', ()
         .filter((tool) => !registered.has(tool));
       expect(orphans).toEqual([]);
     }
+  });
+});
+
+describe('unknown argument keys are dropped out loud (#438)', () => {
+  const connect = async (): Promise<{ server: CoolifyMcpServer; client: Client }> => {
+    const server = new CoolifyMcpServer({
+      baseUrl: 'http://localhost:3000',
+      accessToken: 'test-token',
+    });
+    const client = new Client({ name: 'test', version: '0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    return { server, client };
+  };
+
+  it('sends only declared fields and names the flag it dropped (the #434 shape)', async () => {
+    const { server, client } = await connect();
+    const spy = jest
+      .spyOn(server['client'], 'updateApplication')
+      .mockResolvedValue({ uuid: 'app-uuid' } as never);
+
+    try {
+      const result = (await client.callTool({
+        name: 'application',
+        arguments: { action: 'update', uuid: 'app-uuid', name: 'shop', not_a_real_flag: true },
+      })) as { content: Array<{ text: string }> };
+
+      expect(spy).toHaveBeenCalledWith('app-uuid', { name: 'shop' });
+      expect(JSON.parse(result.content[0].text)).toBeDefined();
+      expect(result.content[1].text).toBe(
+        'Note: ignored `not_a_real_flag`, which application does not accept, so it was not sent.',
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('refuses an update left empty, and names what it dropped (the rest of #434)', async () => {
+    const { server, client } = await connect();
+    const spy = jest.spyOn(server['client'], 'updateApplication');
+
+    try {
+      const result = (await client.callTool({
+        name: 'application',
+        arguments: { action: 'update', uuid: 'app-uuid', flag_a: true, flag_b: 'x' },
+      })) as { content: Array<{ text: string }> };
+
+      expect(spy).not.toHaveBeenCalled();
+      expect(result.content[0].text).toBe('Error: nothing to update');
+      expect(result.content[1].text).toBe(
+        'Note: ignored `flag_a`, `flag_b`, which application does not accept, so they were not sent.',
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('names an unknown key inside an array item, and does not forward it', async () => {
+    const { server, client } = await connect();
+    const spy = jest
+      .spyOn(server['client'], 'bulkUpdateApplicationEnvVars')
+      .mockResolvedValue({ message: 'ok' } as never);
+
+    try {
+      const result = (await client.callTool({
+        name: 'env_vars',
+        arguments: {
+          resource: 'application',
+          action: 'bulk_update',
+          uuid: 'app-uuid',
+          data: [{ key: 'FOO', value: 'bar', is_build_time: true }],
+        },
+      })) as { content: Array<{ text: string }> };
+
+      expect(spy).toHaveBeenCalledWith('app-uuid', {
+        data: [{ key: 'FOO', value: 'bar' }],
+      });
+      expect(result.content.at(-1)?.text).toBe(
+        'Note: ignored `data[].is_build_time`, which env_vars does not accept, so it was not sent.',
+      );
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('bounds the note: ten names at most, each cut to 64 characters', async () => {
+    const { server, client } = await connect();
+    jest.spyOn(server['client'], 'getVersion').mockResolvedValue('4.3.23' as never);
+    const extras = Object.fromEntries(
+      Array.from({ length: 12 }, (_, i) => [`${String(i).padStart(2, '0')}${'x'.repeat(100)}`, 1]),
+    );
+
+    try {
+      const result = (await client.callTool({ name: 'get_version', arguments: extras })) as {
+        content: Array<{ text: string }>;
+      };
+      const note = result.content.at(-1)?.text ?? '';
+
+      expect(note).toContain(`\`00${'x'.repeat(62)}\``);
+      expect(note).not.toContain('x'.repeat(63));
+      expect(note).toContain('and 2 more');
+      expect(note).not.toContain('`10');
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('adds nothing when every key is declared', async () => {
+    const { server, client } = await connect();
+    jest.spyOn(server['client'], 'getVersion').mockResolvedValue('4.3.23' as never);
+
+    try {
+      const result = (await client.callTool({ name: 'get_version', arguments: {} })) as {
+        content: Array<{ text: string }>;
+      };
+
+      expect(result.content).toHaveLength(1);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe('tools/list order is deterministic (#337)', () => {
+  // 2026-07-28 says tools SHOULD come back in a stable order: a client that
+  // prompt-caches the list loses the cache on any reorder. Registration order
+  // is the order, so two servers and two calls must agree.
+  const listNames = async (): Promise<string[][]> => {
+    const server = new CoolifyMcpServer({
+      baseUrl: 'http://localhost:3000',
+      accessToken: 'test-token',
+    });
+    const client = new Client({ name: 'test', version: '0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const first = (await client.listTools()).tools.map((t) => t.name);
+      const second = (await client.listTools()).tools.map((t) => t.name);
+      return [first, second];
+    } finally {
+      await client.close();
+    }
+  };
+
+  it('is identical across calls and across server instances', async () => {
+    const [a1, a2] = await listNames();
+    const [b1] = await listNames();
+
+    expect(a1.length).toBeGreaterThan(40);
+    expect(a2).toEqual(a1);
+    expect(b1).toEqual(a1);
+  });
+});
+
+describe('coolify_url tool (#342)', () => {
+  const call = async (uiUrl?: string): Promise<Record<string, unknown>> => {
+    const server = new CoolifyMcpServer({
+      baseUrl: 'http://coolify:8080',
+      uiUrl,
+      accessToken: 'test-token',
+    });
+    const client = new Client({ name: 'test', version: '0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const result = (await client.callTool({
+        name: 'coolify_url',
+        arguments: { resource: 'server', uuid: 'srv-1' },
+      })) as { content: Array<{ text: string }> };
+      return JSON.parse(result.content[0].text);
+    } finally {
+      await client.close();
+    }
+  };
+
+  it('returns the dashboard link on COOLIFY_UI_URL, with no note', async () => {
+    expect(await call('https://coolify.example.com')).toEqual({
+      url: 'https://coolify.example.com/server/srv-1',
+    });
+  });
+
+  it('says when the link is built on an internal base URL', async () => {
+    const result = await call();
+    expect(result.url).toBe('http://coolify:8080/server/srv-1');
+    expect(result.note).toContain('COOLIFY_UI_URL');
   });
 });
 

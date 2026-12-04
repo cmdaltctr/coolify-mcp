@@ -14,9 +14,6 @@ import type {
   UuidResponse,
   CloneResourceRequest,
   CloneResourceResponse,
-  RollbackImagesResponse,
-  RollbackApplicationRequest,
-  RollbackApplicationResponse,
   SharedEnvironmentVariable,
   CreateSharedEnvRequest,
   UpdateSharedEnvRequest,
@@ -81,6 +78,7 @@ import type {
   Deployment,
   DeploymentEssential,
   DeployTriggerResponse,
+  RollbackImages,
   // Team types
   Team,
   TeamMember,
@@ -134,8 +132,13 @@ import type {
   Tag,
   AttachTagsRequest,
 } from '../types/coolify.js';
+import { looksInternalBaseUrl } from './startup-check.js';
 import { TokenSource } from './token-source.js';
-import { isRoutingCatchAllBody } from './api-shape.js';
+import {
+  isCloudflareAccessRedirect,
+  isRoutingCatchAllBody,
+  REDIRECT_STATUSES,
+} from './api-shape.js';
 
 // =============================================================================
 // List Options & Summary Types
@@ -145,6 +148,12 @@ export interface ListOptions {
   page?: number;
   per_page?: number;
   summary?: boolean;
+  /**
+   * Aborts the request. Without one a call waits as long as fetch does, which
+   * against a host that accepts the connection and never answers is minutes
+   * (#393).
+   */
+  signal?: AbortSignal;
 }
 
 export interface PaginatedResponse<T> {
@@ -284,6 +293,38 @@ export class CoolifyApiError extends Error {
 }
 
 /**
+ * One request-path segment built from an identifier.
+ *
+ * Every identifier that goes into an API path passes through here, so it can
+ * only ever name one resource on the route the method meant. Encoding turns
+ * `?`, `#` and `%` into literal characters of the segment. A path separator is
+ * refused rather than encoded: Coolify is a Laravel app, and Laravel decodes
+ * the path before it matches a route, so `%2F` reaches the router as a real
+ * `/` and would select a deeper route. Empty, `.` and `..` are refused too,
+ * because the URL parser would collapse them into a different path.
+ */
+export function pathSegment(value: string | number): string {
+  const raw = String(value);
+  if (raw === '' || raw === '.' || raw === '..' || /[/\\]/.test(raw)) {
+    throw new Error(`Invalid identifier ${JSON.stringify(raw)}`);
+  }
+  return encodeURIComponent(raw);
+}
+
+/**
+ * Backstop for {@link pathSegment}: refuse a request path the URL parser would
+ * rewrite (a dot segment, raw or percent-encoded, a backslash, or a tab or
+ * line break, which it strips), so a path built without it still cannot leave
+ * its route.
+ */
+function assertPlainPath(path: string): void {
+  const pathname = path.split(/[?#]/)[0] ?? '';
+  const rewritten =
+    /[\\\t\n\r]/.test(pathname) || pathname.split('/').some((seg) => /^(\.|%2e){1,2}$/i.test(seg));
+  if (rewritten) throw new Error('Invalid identifier in request path');
+}
+
+/**
  * Was this 404 produced by Coolify's routing catch-all rather than a
  * controller? Body signature shared with doctor — see api-shape.ts. Only a
  * routing miss is safe and useful to retry with a different method.
@@ -329,6 +370,65 @@ const LEGACY_GET_ENDPOINTS = {
 type LegacyGetEndpointKey = (typeof LEGACY_GET_ENDPOINTS)[keyof typeof LEGACY_GET_ENDPOINTS];
 
 /**
+ * Ends a tool error whose cause `doctor` diagnoses (#384): a connection that
+ * failed and a token Coolify refused. "This server's environment" because in
+ * HTTP mode the reader of the error is not who configured the server, and
+ * doctor checks the variables it runs with, not the reader's.
+ */
+export const DOCTOR_POINTER =
+  "To diagnose, run `npx @masonator/coolify-mcp doctor` with this server's environment.";
+
+/**
+ * A Coolify API call that was redirected instead of answered (#453).
+ *
+ * Coolify's API never redirects, so a 3xx came from something in front of it.
+ * Requests are sent with `redirect: 'manual'` for two reasons: following a
+ * Cloudflare Access redirect lands on its login page, a 200 `text/html` that
+ * used to come back as the endpoint's result; and following any redirect to
+ * another host sends our custom headers (the Access service token among them)
+ * to that host, since fetch strips only `Authorization`. Names the target's
+ * host, never the whole `Location`, which can carry query parameters.
+ */
+export function redirectError(
+  status: number,
+  location: string | null,
+  baseUrl: string,
+): CoolifyApiError {
+  let target: URL | undefined;
+  try {
+    target = location ? new URL(location, baseUrl) : undefined;
+  } catch {
+    target = undefined;
+  }
+  const base = new URL(baseUrl);
+  let message: string;
+  if (target && isCloudflareAccessRedirect(target)) {
+    message =
+      `Cloudflare Access intercepted the request before it reached Coolify (HTTP ${status} to its login page at ${target.host}). ` +
+      'Set CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET to an Access service token (for a COOLIFY_INSTANCES entry, put them in its headers), or use an address Access does not guard.';
+  } else if (
+    target &&
+    target.hostname === base.hostname &&
+    base.protocol === 'http:' &&
+    target.protocol === 'https:'
+  ) {
+    message = `Coolify redirects http:// to https:// (HTTP ${status}). Use https://${target.host} as the base URL.`;
+  } else {
+    // On our own host the path is the clue (a proxy canonicalising it); on
+    // another host only the host is shown. Never the query.
+    const where = !target
+      ? 'an unstated address'
+      : target.hostname === base.hostname
+        ? `${target.host}${target.pathname}`
+        : target.host;
+    message =
+      `Coolify did not answer: HTTP ${status} redirect to ${where}. ` +
+      "Coolify's API never redirects, so something in front of it did. Set the base URL to the address that answers directly.";
+  }
+  return new CoolifyApiError(`${message} ${DOCTOR_POINTER}`, status);
+}
+
+/**
  * Map a failed response's status/path to an actionable hint for known Coolify quirks.
  * Coolify sometimes returns bodyless errors (e.g. bare `HTTP 500: Internal Server Error`)
  * that leave the caller guessing at the cause — this appends a short, testable hint for
@@ -347,7 +447,7 @@ export function errorHint(status: number, path: string): string | undefined {
     return 'Coolify v4.2 moved state-changing endpoints from GET to POST; older versions accept GET only. This client retries automatically, so a 405 reaching you means both methods were rejected — check the endpoint path against your Coolify version.';
   }
   if (status === 401 || status === 403) {
-    return 'Check that COOLIFY_ACCESS_TOKEN is valid and has the required scopes for this operation. On Coolify v4.2+, tokens belonging to a Member-role user are read-only and cannot deploy, start, stop, or modify resources.';
+    return `Check that COOLIFY_ACCESS_TOKEN is valid and has the required scopes for this operation. On Coolify v4.2+, tokens belonging to a Member-role user are read-only and cannot deploy, start, stop, or modify resources. ${DOCTOR_POINTER}`;
   }
   // Covers /applications AND /databases: `list_containers` calls both in
   // parallel, and whichever 404 loses the race is the one the user sees — on
@@ -365,6 +465,11 @@ export function errorHint(status: number, path: string): string | undefined {
     // Both causes look identical from the status, so name both rather than
     // pointing confidently at the wrong one.
     return 'Tag endpoints require Coolify v4.2+ (coollabsio/coolify#9275) — check with get_version. If your instance is already v4.2+, the uuid may belong to a different resource type than this route.';
+  }
+  if (status === 404 && /\/rollback(-images)?$/.test(path)) {
+    // Rollback is 4.3+ and absent before it; without this the generic
+    // uuid-mismatch hint below blames the uuid (#442).
+    return 'Rollback requires Coolify v4.3+ — check with `get_version`; on an older instance the route does not exist. If your instance is already v4.3+, the application uuid may be wrong. Before 4.3, roll back by deploying an older commit.';
   }
   if (status === 404 && /\/move$/.test(path)) {
     // `/move` is new in v4.2 and never existed before it, so there is no method
@@ -385,19 +490,25 @@ export function errorHint(status: number, path: string): string | undefined {
     // and must not be told it needs 4.2.
     return 'Volume backup schedules require Coolify v4.2+ (coollabsio/coolify volume backups) — check with `get_version`; on an older instance the route does not exist at all. If your instance is already v4.2+, the resource uuid or storage_uuid may be wrong. Note this is different from `database_backups`, which schedules database dumps and works on older versions. Upgrade: `curl -fsSL https://cdn.coollabs.io/coolify/install.sh | bash -s 4.2.0`';
   }
-  // clone, rollback and shared (team/project/environment/server) env vars all
-  // arrived in v4.3.0 and are absent before it, so an older instance answers
-  // through the routing catch-all. Resource env vars (/applications/{uuid}/envs
-  // and friends) are long-standing and must not match: the shared-env pattern
-  // is anchored to the four shared scopes only.
+  // clone and shared (team/project/environment/server) env vars both arrived
+  // in v4.3.0 and are absent before it, so an older instance answers through
+  // the routing catch-all. Resource env vars (/applications/{uuid}/envs and
+  // friends) are long-standing and must not match: the shared-env pattern is
+  // anchored to the four shared scopes only. Rollback has its own hint above.
   if (
     status === 404 &&
-    (/\/(clone|rollback|rollback-images)(\?|$)/.test(path) ||
+    (/\/clone(\?|$)/.test(path) ||
       /^\/(team|projects\/[\w-]+(\/environments\/[^/?]+)?|servers\/[\w-]+)\/envs(\/\d+)?(\?|$)/.test(
         path,
       ))
   ) {
-    return 'clone, deployment rollback and shared_env require Coolify v4.3+ — check with `get_version`; on an older instance the route does not exist at all. If your instance is already v4.3+, the uuid, env_id or environment name may be wrong, or belong to a different resource type than this route.';
+    return 'clone and shared_env require Coolify v4.3+ — check with `get_version`; on an older instance the route does not exist at all. If your instance is already v4.3+, the uuid, env_id or environment name may be wrong, or belong to a different resource type than this route.';
+  }
+  if (status === 422 && /\/storages$/.test(path)) {
+    // Storage create and update 422 any field outside a per-action allowlist,
+    // and 4.3.22 took `host_path` out of it (coollabsio/coolify 128939b0). The
+    // status cannot say which field it was, so name the likely ones (#416).
+    return 'Coolify rejects storage fields it does not allow for this action or type. Likely causes: `host_path`, which Coolify 4.3.22 removed (omit it and use a named volume); a field for the other type or action (`content` on persistent, `name` on file, `is_directory` on update); or a missing `name` (persistent) or `mount_path`. The error body names the field.';
   }
   if (status === 404 && /\/[\w-]{8,}(\/|$)/.test(path)) {
     return 'The uuid may belong to a different resource type than requested (e.g. an application uuid used on a service/database route).';
@@ -714,9 +825,48 @@ const ALWAYS_MASKED_FIELDS: ReadonlySet<string> = new Set([
   'webhook_secret',
 ]);
 
-function deepSanitize(value: unknown, reveal: boolean): unknown {
+/**
+ * Shorter submitted values are left in error messages. Masking `a` or `1`
+ * everywhere would shred the message, and a value that short is not a secret.
+ */
+const MIN_SCRUBBED_LENGTH = 4;
+
+/** Every string of scrubbable length sent under a `value` key, at any depth. */
+function submittedValues(node: unknown, found: string[] = []): string[] {
+  if (Array.isArray(node)) {
+    for (const entry of node) submittedValues(entry, found);
+  } else if (node !== null && typeof node === 'object') {
+    for (const [key, entry] of Object.entries(node)) {
+      if (key === 'value' && typeof entry === 'string' && entry.length >= MIN_SCRUBBED_LENGTH)
+        found.push(entry);
+      else submittedValues(entry, found);
+    }
+  }
+  return found;
+}
+
+/**
+ * The message with every submitted env value replaced by the mask. A
+ * validation message can quote the input (`The value "…" is invalid`), and
+ * the input is the secret.
+ */
+function scrubSubmittedValues(message: string, body: RequestInit['body']): string {
+  if (typeof body !== 'string') return message;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return message;
+  }
+  // Longest first, so a value that contains another is masked whole.
+  return submittedValues(parsed)
+    .sort((a, b) => b.length - a.length)
+    .reduce((text, secret) => text.split(secret).join(MASKED_VALUE), message);
+}
+
+function deepSanitize(value: unknown, reveal: boolean, maskEnvValues = false): unknown {
   if (Array.isArray(value)) {
-    return value.map((entry) => deepSanitize(entry, reveal));
+    return value.map((entry) => deepSanitize(entry, reveal, maskEnvValues));
   }
   if (value === null || typeof value !== 'object') return value;
 
@@ -734,17 +884,11 @@ function deepSanitize(value: unknown, reveal: boolean): unknown {
       out[key] = MASKED_VALUE;
       continue;
     }
-    if (!reveal && key === 'environment_variables' && Array.isArray(entry)) {
-      out[key] = entry.map((envVar) => {
-        if (envVar === null || typeof envVar !== 'object') return envVar;
-        const masked = { ...(envVar as Record<string, unknown>) };
-        if (masked.value != null) masked.value = MASKED_VALUE;
-        if (masked.real_value != null) masked.real_value = MASKED_VALUE;
-        return masked;
-      });
+    if (!reveal && maskEnvValues && entry != null && (key === 'value' || key === 'real_value')) {
+      out[key] = MASKED_VALUE;
       continue;
     }
-    out[key] = deepSanitize(entry, reveal);
+    out[key] = deepSanitize(entry, reveal, maskEnvValues || key === 'environment_variables');
   }
   return out;
 }
@@ -752,8 +896,42 @@ function deepSanitize(value: unknown, reveal: boolean): unknown {
 /**
  * HTTP client for the Coolify API
  */
+/** Resources that have a page of their own in the Coolify dashboard (#342). */
+export const UI_RESOURCES = [
+  'application',
+  'database',
+  'service',
+  'deployment',
+  'server',
+  'project',
+  'environment',
+  'private_key',
+] as const;
+export type UiResource = (typeof UI_RESOURCES)[number];
+
+interface EnvironmentLocation {
+  project_uuid: string;
+  environment_uuid: string;
+}
+
+interface EnvironmentIndex {
+  byId: Map<number, EnvironmentLocation>;
+  byUuid: Map<string, EnvironmentLocation>;
+  /** Projects whose detail failed or carried no environments list. */
+  unread: string[];
+}
+
 export class CoolifyClient {
   private readonly baseUrl: string;
+  private readonly uiUrl: string;
+  private readonly uiUrlConfigured: boolean;
+  /**
+   * `environment_id` → project and environment uuids, for dashboard links
+   * (#342). Resources carry only the numeric id, and every dashboard path
+   * needs both uuids. Ids are immutable, so the index is only rebuilt when a
+   * lookup misses (a new environment), never on a timer.
+   */
+  private environmentIndex: Promise<EnvironmentIndex> | null = null;
   private readonly tokens: TokenSource;
   private readonly customHeaders: Record<string, string>;
   private cachedVersion: string | null = null;
@@ -772,6 +950,8 @@ export class CoolifyClient {
     // Throws when neither a token nor a readable token file is configured.
     this.tokens = new TokenSource(config);
     this.baseUrl = config.baseUrl.replace(/\/$/, '');
+    this.uiUrlConfigured = Boolean(config.uiUrl);
+    this.uiUrl = (config.uiUrl ?? config.baseUrl).replace(/\/$/, '');
 
     const reserved = new Set(['authorization', 'content-type']);
     const raw = config.customHeaders ?? {};
@@ -818,11 +998,17 @@ export class CoolifyClient {
     options: RequestInit = {},
     sanitize?: { reveal?: boolean },
   ): Promise<T> {
+    assertPlainPath(path);
     const url = `${this.baseUrl}/api/v1${path}`;
+    const isEnvMutation =
+      options.method !== undefined &&
+      options.method !== 'GET' &&
+      /^\/(applications|services|databases)\/[^/]+\/envs(?:\/|$)/.test(path);
 
     try {
       const response = await fetch(url, {
         ...options,
+        redirect: 'manual',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${this.tokens.current()}`,
@@ -830,6 +1016,15 @@ export class CoolifyClient {
           ...options.headers,
         },
       });
+      if (REDIRECT_STATUSES.has(response.status)) {
+        // Unread, so release it rather than parking the socket until GC.
+        void response.body?.cancel();
+        throw redirectError(
+          response.status,
+          response.headers?.get('location') ?? null,
+          this.baseUrl,
+        );
+      }
 
       // Handle empty responses (204 No Content, etc.)
       const text = await response.text();
@@ -851,8 +1046,11 @@ export class CoolifyClient {
 
       if (!response.ok) {
         const error = data as ErrorResponse;
+        // On an env write, a 5xx message is exception text of unknown content
+        // (a SQL error carries its bound values), so only the status is kept.
+        const upstreamMessage = isEnvMutation && response.status >= 500 ? undefined : error.message;
         // Include validation errors if present
-        let errorMessage = error.message || `HTTP ${response.status}: ${response.statusText}`;
+        let errorMessage = upstreamMessage || `HTTP ${response.status}: ${response.statusText}`;
         if (error.errors && Object.keys(error.errors).length > 0) {
           const validationDetails = Object.entries(error.errors)
             .map(
@@ -862,24 +1060,27 @@ export class CoolifyClient {
             .join('; ');
           errorMessage = `${errorMessage} - ${validationDetails}`;
         }
+        if (isEnvMutation) {
+          // Field names, Coolify's messages and the hint are how the model
+          // fixes its request; the submitted values are not needed for that.
+          errorMessage = scrubSubmittedValues(errorMessage, options.body);
+        }
         const hint = errorHint(response.status, path);
         if (hint) {
           errorMessage = `${errorMessage} (${hint})`;
         }
-        throw new CoolifyApiError(errorMessage, response.status, data);
+        throw new CoolifyApiError(errorMessage, response.status, isEnvMutation ? undefined : data);
       }
 
       // Every response leaves through the sanitizer — see deepSanitize for
       // the rules and the history of doing this per-endpoint instead.
-      return deepSanitize(data, sanitize?.reveal === true) as T;
-    } catch (error) {
-      if (error instanceof TypeError && error.message.includes('fetch')) {
-        throw new Error(
-          `Failed to connect to Coolify server at ${this.baseUrl}. Please check if the server is running and accessible.`,
-          { cause: error },
-        );
+      // Opaque success bodies cannot be safely redacted by field name.
+      if (isEnvMutation && (data === null || typeof data !== 'object')) {
+        return { message: 'Environment mutation completed.' } as T;
       }
-      throw error;
+      return deepSanitize(data, !isEnvMutation && sanitize?.reveal === true, isEnvMutation) as T;
+    } catch (error) {
+      throw this.connectionError(error, !isEnvMutation);
     }
   }
 
@@ -981,24 +1182,38 @@ export class CoolifyClient {
   // Health & Version
   // ===========================================================================
 
-  async getVersion(): Promise<Version> {
+  async getVersion(options?: { signal?: AbortSignal }): Promise<Version> {
     if (this.cachedVersion) {
       return { version: this.cachedVersion };
     }
     // The /version endpoint returns plain text, not JSON
     const url = `${this.baseUrl}/api/v1/version`;
-    const response = await fetch(url, {
-      headers: {
-        // Current token, but no 401 retry: this path calls fetch() directly
-        // rather than through request(), because /version answers in plain
-        // text. A version probe is not worth a second round trip.
-        Authorization: `Bearer ${this.tokens.current()}`,
-        ...this.customHeaders,
-      },
-    });
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        redirect: 'manual',
+        signal: options?.signal,
+        headers: {
+          // Current token, but no 401 retry: this path calls fetch() directly
+          // rather than through request(), because /version answers in plain
+          // text. A version probe is not worth a second round trip.
+          Authorization: `Bearer ${this.tokens.current()}`,
+          ...this.customHeaders,
+        },
+      });
+    } catch (error) {
+      throw this.connectionError(error);
+    }
 
+    if (REDIRECT_STATUSES.has(response.status)) {
+      void response.body?.cancel();
+      throw redirectError(response.status, response.headers?.get('location') ?? null, this.baseUrl);
+    }
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+      // The same hint request() gives, so `get_version` (often a model's first
+      // call on a misconfigured server) points at doctor too (#384).
+      const hint = errorHint(response.status, '/version');
+      throw new Error(`HTTP ${response.status}: ${response.statusText}${hint ? ` (${hint})` : ''}`);
     }
 
     const version = await response.text();
@@ -1010,15 +1225,18 @@ export class CoolifyClient {
     return this.cachedVersion;
   }
 
-  async validateConnection(): Promise<void> {
-    try {
-      await this.getVersion();
-    } catch (error) {
-      throw new Error(
-        `Failed to connect to Coolify server: ${error instanceof Error ? error.message : 'Unknown error'}`,
-        { cause: error },
+  /**
+   * A fetch that never reached Coolify, as the message every caller shows.
+   * Anything else (an abort, a thrown CoolifyApiError) passes through as is.
+   */
+  private connectionError(error: unknown, keepCause = true): unknown {
+    if (error instanceof TypeError && error.message.includes('fetch')) {
+      return new Error(
+        `Failed to connect to Coolify server at ${this.baseUrl}. Please check if the server is running and accessible. ${DOCTOR_POINTER}`,
+        keepCause ? { cause: error } : undefined,
       );
     }
+    return error;
   }
 
   // ===========================================================================
@@ -1030,12 +1248,12 @@ export class CoolifyClient {
       page: options?.page,
       per_page: options?.per_page,
     });
-    const servers = await this.request<Server[]>(`/servers${query}`);
+    const servers = await this.request<Server[]>(`/servers${query}`, { signal: options?.signal });
     return options?.summary && Array.isArray(servers) ? servers.map(toServerSummary) : servers;
   }
 
   async getServer(uuid: string): Promise<Server> {
-    return this.request<Server>(`/servers/${uuid}`);
+    return this.request<Server>(`/servers/${pathSegment(uuid)}`);
   }
 
   async createServer(data: CreateServerRequest): Promise<UuidResponse> {
@@ -1046,7 +1264,7 @@ export class CoolifyClient {
   }
 
   async updateServer(uuid: string, data: UpdateServerRequest): Promise<Server> {
-    const server = await this.request<Server>(`/servers/${uuid}`, {
+    const server = await this.request<Server>(`/servers/${pathSegment(uuid)}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
@@ -1054,17 +1272,17 @@ export class CoolifyClient {
   }
 
   async deleteServer(uuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/servers/${uuid}`, {
+    return this.request<MessageResponse>(`/servers/${pathSegment(uuid)}`, {
       method: 'DELETE',
     });
   }
 
   async getServerResources(uuid: string): Promise<ServerResource[]> {
-    return this.request<ServerResource[]>(`/servers/${uuid}/resources`);
+    return this.request<ServerResource[]>(`/servers/${pathSegment(uuid)}/resources`);
   }
 
   async getServerDomains(uuid: string): Promise<ServerDomain[]> {
-    return this.request<ServerDomain[]>(`/servers/${uuid}/domains`);
+    return this.request<ServerDomain[]>(`/servers/${pathSegment(uuid)}/domains`);
   }
 
   /**
@@ -1074,7 +1292,7 @@ export class CoolifyClient {
    */
   async listDestinations(serverUuid?: string): Promise<Destination[]> {
     return this.request<Destination[]>(
-      serverUuid ? `/servers/${serverUuid}/destinations` : '/destinations',
+      serverUuid ? `/servers/${pathSegment(serverUuid)}/destinations` : '/destinations',
     );
   }
 
@@ -1082,7 +1300,7 @@ export class CoolifyClient {
     // POST from v4.2, GET only before it. See postWithLegacyGetFallback.
     return this.postWithLegacyGetFallback<ServerValidation>(
       LEGACY_GET_ENDPOINTS.serversValidate,
-      `/servers/${uuid}/validate`,
+      `/servers/${pathSegment(uuid)}/validate`,
     );
   }
 
@@ -1091,28 +1309,30 @@ export class CoolifyClient {
   // ===========================================================================
 
   async getDestination(uuid: string): Promise<Destination> {
-    return this.request<Destination>(`/destinations/${uuid}`);
+    return this.request<Destination>(`/destinations/${pathSegment(uuid)}`);
   }
 
   async createDestination(
     serverUuid: string,
     data: CreateDestinationRequest,
   ): Promise<Destination> {
-    return this.request<Destination>(`/servers/${serverUuid}/destinations`, {
+    return this.request<Destination>(`/servers/${pathSegment(serverUuid)}/destinations`, {
       method: 'POST',
       body: JSON.stringify(cleanRequestData(data)),
     });
   }
 
   async updateDestination(uuid: string, data: UpdateDestinationRequest): Promise<Destination> {
-    return this.request<Destination>(`/destinations/${uuid}`, {
+    return this.request<Destination>(`/destinations/${pathSegment(uuid)}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
   }
 
   async deleteDestination(uuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/destinations/${uuid}`, { method: 'DELETE' });
+    return this.request<MessageResponse>(`/destinations/${pathSegment(uuid)}`, {
+      method: 'DELETE',
+    });
   }
 
   // ===========================================================================
@@ -1124,12 +1344,144 @@ export class CoolifyClient {
       page: options?.page,
       per_page: options?.per_page,
     });
-    const projects = await this.request<Project[]>(`/projects${query}`);
+    const projects = await this.request<Project[]>(`/projects${query}`, {
+      signal: options?.signal,
+    });
     return options?.summary && Array.isArray(projects) ? projects.map(toProjectSummary) : projects;
   }
 
   async getProject(uuid: string): Promise<Project> {
-    return this.request<Project>(`/projects/${uuid}`);
+    return this.request<Project>(`/projects/${pathSegment(uuid)}`);
+  }
+
+  // ===========================================================================
+  // Dashboard links (#342)
+  // ===========================================================================
+
+  /**
+   * The dashboard URL for one resource, from Coolify's web routes (stable
+   * since v4.0.0). Built, never guessed: an application, database or service
+   * page needs its project and environment uuids, which the API does not
+   * return on the resource, so they come from the environment index.
+   */
+  async resourceUrl(
+    resource: UiResource,
+    uuid: string,
+  ): Promise<{ url: string; internal: boolean }> {
+    const path = await this.resourcePath(resource, uuid);
+    return {
+      url: `${this.uiUrl}${path}`,
+      internal: !this.uiUrlConfigured && looksInternalBaseUrl(this.baseUrl),
+    };
+  }
+
+  private async resourcePath(resource: UiResource, uuid: string): Promise<string> {
+    const id = encodeURIComponent(uuid);
+    switch (resource) {
+      case 'server':
+        return `/server/${id}`;
+      case 'project':
+        return `/project/${id}`;
+      case 'private_key':
+        return `/security/private-key/${id}`;
+      case 'environment': {
+        const at = await this.locateEnvironment((index) => index.byUuid.get(uuid), uuid);
+        return `/project/${at.project_uuid}/environment/${at.environment_uuid}`;
+      }
+      case 'application':
+      case 'database':
+      case 'service': {
+        // Independent, so in parallel: the index build is 1 + P requests.
+        const [found] = await Promise.all([
+          resource === 'application'
+            ? this.getApplication(uuid)
+            : resource === 'database'
+              ? this.getDatabase(uuid)
+              : this.getService(uuid),
+          this.loadEnvironmentIndex(),
+        ]);
+        const environmentId = found.environment_id;
+        if (typeof environmentId !== 'number') {
+          throw new Error(`Coolify did not return an environment for ${resource} ${uuid}.`);
+        }
+        const at = await this.locateEnvironment(
+          (index) => index.byId.get(environmentId),
+          `${resource} ${uuid}`,
+        );
+        return `/project/${at.project_uuid}/environment/${at.environment_uuid}/${resource}/${id}`;
+      }
+      case 'deployment': {
+        const deployment = await this.getDeployment(uuid);
+        if (!deployment.application_uuid) {
+          throw new Error(`Deployment ${uuid} does not name its application.`);
+        }
+        const app = await this.resourcePath('application', deployment.application_uuid);
+        // The route segment is the deployment uuid, whichever id was passed.
+        return `${app}/deployment/${encodeURIComponent(deployment.deployment_uuid || uuid)}`;
+      }
+    }
+  }
+
+  /** Look a location up, rebuilding the index once if it misses. */
+  private async locateEnvironment(
+    pick: (index: EnvironmentIndex) => EnvironmentLocation | undefined,
+    what: string,
+  ): Promise<EnvironmentLocation> {
+    const cached = this.environmentIndex !== null;
+    const used = this.loadEnvironmentIndex();
+    let index = await used;
+    let hit = pick(index);
+    if (!hit && cached) {
+      // Invalidate only the build this lookup used: a concurrent lookup may
+      // already have replaced it with a fresh one.
+      if (this.environmentIndex === used) this.environmentIndex = null;
+      index = await this.loadEnvironmentIndex();
+      hit = pick(index);
+    }
+    if (!hit) {
+      const unread =
+        index.unread.length > 0
+          ? ` Could not read ${index.unread.length} project(s): ${index.unread.join(', ')}.`
+          : '';
+      throw new Error(`Could not find the project and environment for ${what}.${unread}`);
+    }
+    return hit;
+  }
+
+  private loadEnvironmentIndex(): Promise<EnvironmentIndex> {
+    if (!this.environmentIndex) {
+      this.environmentIndex = this.buildEnvironmentIndex().catch((error: unknown) => {
+        // A failed build is not an index: the next lookup must try again.
+        this.environmentIndex = null;
+        throw error;
+      });
+    }
+    return this.environmentIndex;
+  }
+
+  /**
+   * `GET /projects` omits environments; `GET /projects/{uuid}` includes them
+   * with both `id` and `uuid` (verified live, 2026-09-30, although the spec's
+   * Project schema lists neither).
+   */
+  private async buildEnvironmentIndex(): Promise<EnvironmentIndex> {
+    const uuids = (await this.listProjects()).map((project) => project.uuid);
+    // allSettled: one project this token cannot read must not take every
+    // other link down with it. Its resources miss, and the error names it.
+    const detailed = await Promise.allSettled(uuids.map((uuid) => this.getProject(uuid)));
+    const index: EnvironmentIndex = { byId: new Map(), byUuid: new Map(), unread: [] };
+    detailed.forEach((result, i) => {
+      if (result.status === 'rejected' || !Array.isArray(result.value.environments)) {
+        index.unread.push(uuids[i]);
+        return;
+      }
+      for (const environment of result.value.environments) {
+        const at = { project_uuid: uuids[i], environment_uuid: environment.uuid };
+        index.byId.set(environment.id, at);
+        index.byUuid.set(environment.uuid, at);
+      }
+    });
+    return index;
   }
 
   async createProject(data: CreateProjectRequest): Promise<UuidResponse> {
@@ -1140,14 +1492,14 @@ export class CoolifyClient {
   }
 
   async updateProject(uuid: string, data: UpdateProjectRequest): Promise<Project> {
-    return this.request<Project>(`/projects/${uuid}`, {
+    return this.request<Project>(`/projects/${pathSegment(uuid)}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
   }
 
   async deleteProject(uuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/projects/${uuid}`, {
+    return this.request<MessageResponse>(`/projects/${pathSegment(uuid)}`, {
       method: 'DELETE',
     });
   }
@@ -1157,7 +1509,7 @@ export class CoolifyClient {
   // ===========================================================================
 
   async listProjectEnvironments(projectUuid: string): Promise<Environment[]> {
-    return this.request<Environment[]>(`/projects/${projectUuid}/environments`);
+    return this.request<Environment[]>(`/projects/${pathSegment(projectUuid)}/environments`);
   }
 
   async getProjectEnvironment(
@@ -1165,7 +1517,7 @@ export class CoolifyClient {
     environmentNameOrUuid: string,
   ): Promise<Environment> {
     return this.request<Environment>(
-      `/projects/${projectUuid}/${encodeURIComponent(environmentNameOrUuid)}`,
+      `/projects/${pathSegment(projectUuid)}/${pathSegment(environmentNameOrUuid)}`,
     );
   }
 
@@ -1214,7 +1566,7 @@ export class CoolifyClient {
     projectUuid: string,
     data: CreateEnvironmentRequest,
   ): Promise<UuidResponse> {
-    return this.request<UuidResponse>(`/projects/${projectUuid}/environments`, {
+    return this.request<UuidResponse>(`/projects/${pathSegment(projectUuid)}/environments`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
@@ -1225,7 +1577,7 @@ export class CoolifyClient {
     environmentNameOrUuid: string,
   ): Promise<MessageResponse> {
     return this.request<MessageResponse>(
-      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}`,
+      `/projects/${pathSegment(projectUuid)}/environments/${pathSegment(environmentNameOrUuid)}`,
       {
         method: 'DELETE',
       },
@@ -1241,12 +1593,18 @@ export class CoolifyClient {
       page: options?.page,
       per_page: options?.per_page,
     });
-    const apps = await this.request<Application[]>(`/applications${query}`);
+    const apps = await this.request<Application[]>(`/applications${query}`, {
+      signal: options?.signal,
+    });
     return options?.summary && Array.isArray(apps) ? apps.map(toApplicationSummary) : apps;
   }
 
   async getApplication(uuid: string, options?: { reveal?: boolean }): Promise<Application> {
-    return this.request<Application>(`/applications/${uuid}`, {}, { reveal: options?.reveal });
+    return this.request<Application>(
+      `/applications/${pathSegment(uuid)}`,
+      {},
+      { reveal: options?.reveal },
+    );
   }
 
   /**
@@ -1366,7 +1724,7 @@ export class CoolifyClient {
     if (mapped.docker_compose_raw) {
       (payload as Record<string, unknown>).docker_compose_raw = toBase64(mapped.docker_compose_raw);
     }
-    const app = await this.request<Application>(`/applications/${uuid}`, {
+    const app = await this.request<Application>(`/applications/${pathSegment(uuid)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     });
@@ -1392,21 +1750,21 @@ export class CoolifyClient {
    * version message.
    */
   async moveApplication(uuid: string, environmentUuid: string): Promise<MoveResourceResponse> {
-    return this.request<MoveResourceResponse>(`/applications/${uuid}/move`, {
+    return this.request<MoveResourceResponse>(`/applications/${pathSegment(uuid)}/move`, {
       method: 'POST',
       body: JSON.stringify({ environment_uuid: environmentUuid }),
     });
   }
 
   async moveDatabase(uuid: string, environmentUuid: string): Promise<MoveResourceResponse> {
-    return this.request<MoveResourceResponse>(`/databases/${uuid}/move`, {
+    return this.request<MoveResourceResponse>(`/databases/${pathSegment(uuid)}/move`, {
       method: 'POST',
       body: JSON.stringify({ environment_uuid: environmentUuid }),
     });
   }
 
   async moveService(uuid: string, environmentUuid: string): Promise<MoveResourceResponse> {
-    return this.request<MoveResourceResponse>(`/services/${uuid}/move`, {
+    return this.request<MoveResourceResponse>(`/services/${pathSegment(uuid)}/move`, {
       method: 'POST',
       body: JSON.stringify({ environment_uuid: environmentUuid }),
     });
@@ -1419,7 +1777,7 @@ export class CoolifyClient {
       docker_cleanup: options?.dockerCleanup,
       delete_connected_networks: options?.deleteConnectedNetworks,
     });
-    return this.request<MessageResponse>(`/applications/${uuid}${query}`, {
+    return this.request<MessageResponse>(`/applications/${pathSegment(uuid)}${query}`, {
       method: 'DELETE',
     });
   }
@@ -1430,7 +1788,9 @@ export class CoolifyClient {
     showTimestamps?: boolean,
   ): Promise<string> {
     const query = this.buildQueryString({ lines, show_timestamps: showTimestamps });
-    return unwrapLogs(await this.request<unknown>(`/applications/${uuid}/logs${query}`));
+    return unwrapLogs(
+      await this.request<unknown>(`/applications/${pathSegment(uuid)}/logs${query}`),
+    );
   }
 
   async getDatabaseLogs(
@@ -1439,7 +1799,7 @@ export class CoolifyClient {
     showTimestamps?: boolean,
   ): Promise<string> {
     const query = this.buildQueryString({ lines, show_timestamps: showTimestamps });
-    return unwrapLogs(await this.request<unknown>(`/databases/${uuid}/logs${query}`));
+    return unwrapLogs(await this.request<unknown>(`/databases/${pathSegment(uuid)}/logs${query}`));
   }
 
   /**
@@ -1459,7 +1819,7 @@ export class CoolifyClient {
       lines,
       show_timestamps: showTimestamps,
     });
-    return unwrapLogs(await this.request<unknown>(`/services/${uuid}/logs${query}`));
+    return unwrapLogs(await this.request<unknown>(`/services/${pathSegment(uuid)}/logs${query}`));
   }
 
   // ===========================================================================
@@ -1475,62 +1835,71 @@ export class CoolifyClient {
   }
 
   async listApplicationTags(uuid: string): Promise<Tag[]> {
-    return this.request<Tag[]>(`/applications/${uuid}/tags`);
+    return this.request<Tag[]>(`/applications/${pathSegment(uuid)}/tags`);
   }
 
   async listDatabaseTags(uuid: string): Promise<Tag[]> {
-    return this.request<Tag[]>(`/databases/${uuid}/tags`);
+    return this.request<Tag[]>(`/databases/${pathSegment(uuid)}/tags`);
   }
 
   async listServiceTags(uuid: string): Promise<Tag[]> {
-    return this.request<Tag[]>(`/services/${uuid}/tags`);
+    return this.request<Tag[]>(`/services/${pathSegment(uuid)}/tags`);
   }
 
   async attachApplicationTags(uuid: string, data: AttachTagsRequest): Promise<Tag[]> {
-    return this.request<Tag[]>(`/applications/${uuid}/tags`, {
+    return this.request<Tag[]>(`/applications/${pathSegment(uuid)}/tags`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
   }
 
   async attachDatabaseTags(uuid: string, data: AttachTagsRequest): Promise<Tag[]> {
-    return this.request<Tag[]>(`/databases/${uuid}/tags`, {
+    return this.request<Tag[]>(`/databases/${pathSegment(uuid)}/tags`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
   }
 
   async attachServiceTags(uuid: string, data: AttachTagsRequest): Promise<Tag[]> {
-    return this.request<Tag[]>(`/services/${uuid}/tags`, {
+    return this.request<Tag[]>(`/services/${pathSegment(uuid)}/tags`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
   }
 
   async detachApplicationTag(uuid: string, tagUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/applications/${uuid}/tags/${tagUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/applications/${pathSegment(uuid)}/tags/${pathSegment(tagUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   async detachDatabaseTag(uuid: string, tagUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/tags/${tagUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/databases/${pathSegment(uuid)}/tags/${pathSegment(tagUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   async detachServiceTag(uuid: string, tagUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/tags/${tagUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/services/${pathSegment(uuid)}/tags/${pathSegment(tagUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   async listServiceApplications(uuid: string): Promise<ServiceSubResource[]> {
-    return this.request<ServiceSubResource[]>(`/services/${uuid}/applications`);
+    return this.request<ServiceSubResource[]>(`/services/${pathSegment(uuid)}/applications`);
   }
 
   async listServiceDatabases(uuid: string): Promise<ServiceSubResource[]> {
-    return this.request<ServiceSubResource[]>(`/services/${uuid}/databases`);
+    return this.request<ServiceSubResource[]>(`/services/${pathSegment(uuid)}/databases`);
   }
 
   async startApplication(
@@ -1541,19 +1910,22 @@ export class CoolifyClient {
       force: options?.force,
       instant_deploy: options?.instant_deploy,
     });
-    return this.request<ApplicationActionResponse>(`/applications/${uuid}/start${query}`, {
-      method: 'POST',
-    });
+    return this.request<ApplicationActionResponse>(
+      `/applications/${pathSegment(uuid)}/start${query}`,
+      {
+        method: 'POST',
+      },
+    );
   }
 
   async stopApplication(uuid: string): Promise<ApplicationActionResponse> {
-    return this.request<ApplicationActionResponse>(`/applications/${uuid}/stop`, {
+    return this.request<ApplicationActionResponse>(`/applications/${pathSegment(uuid)}/stop`, {
       method: 'POST',
     });
   }
 
   async restartApplication(uuid: string): Promise<ApplicationActionResponse> {
-    return this.request<ApplicationActionResponse>(`/applications/${uuid}/restart`, {
+    return this.request<ApplicationActionResponse>(`/applications/${pathSegment(uuid)}/restart`, {
       method: 'POST',
     });
   }
@@ -1573,7 +1945,9 @@ export class CoolifyClient {
     uuid: string,
     options?: { summary?: boolean; reveal?: boolean },
   ): Promise<EnvironmentVariable[] | EnvVarSummary[]> {
-    const envVars = await this.request<EnvironmentVariable[]>(`/applications/${uuid}/envs`);
+    const envVars = await this.request<EnvironmentVariable[]>(
+      `/applications/${pathSegment(uuid)}/envs`,
+    );
     const reveal = options?.reveal === true;
     if (options?.summary) {
       const summaries = envVars.map(toEnvVarSummary);
@@ -1583,14 +1957,14 @@ export class CoolifyClient {
   }
 
   async createApplicationEnvVar(uuid: string, data: CreateEnvVarRequest): Promise<UuidResponse> {
-    return this.request<UuidResponse>(`/applications/${uuid}/envs`, {
+    return this.request<UuidResponse>(`/applications/${pathSegment(uuid)}/envs`, {
       method: 'POST',
       body: JSON.stringify(cleanRequestData(data)),
     });
   }
 
   async updateApplicationEnvVar(uuid: string, data: UpdateEnvVarRequest): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/applications/${uuid}/envs`, {
+    return this.request<MessageResponse>(`/applications/${pathSegment(uuid)}/envs`, {
       method: 'PATCH',
       body: JSON.stringify(cleanRequestData(data)),
     });
@@ -1600,16 +1974,19 @@ export class CoolifyClient {
     uuid: string,
     data: BulkUpdateEnvVarsRequest,
   ): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/applications/${uuid}/envs/bulk`, {
+    return this.request<MessageResponse>(`/applications/${pathSegment(uuid)}/envs/bulk`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
   }
 
   async deleteApplicationEnvVar(uuid: string, envUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/applications/${uuid}/envs/${envUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/applications/${pathSegment(uuid)}/envs/${pathSegment(envUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   // ===========================================================================
@@ -1634,8 +2011,8 @@ export class CoolifyClient {
       per_page: options?.per_page,
     });
     const [dbsResult, resourcesResult] = await Promise.allSettled([
-      this.request<Database[]>(`/databases${query}`),
-      this.request<ResourceListItemFull[]>('/resources'),
+      this.request<Database[]>(`/databases${query}`, { signal: options?.signal }),
+      this.request<ResourceListItemFull[]>('/resources', { signal: options?.signal }),
     ]);
     if (dbsResult.status === 'rejected') throw dbsResult.reason;
     let dbs = dbsResult.value;
@@ -1662,11 +2039,15 @@ export class CoolifyClient {
   }
 
   async getDatabase(uuid: string, options?: { reveal?: boolean }): Promise<Database> {
-    return this.request<Database>(`/databases/${uuid}`, {}, { reveal: options?.reveal });
+    return this.request<Database>(
+      `/databases/${pathSegment(uuid)}`,
+      {},
+      { reveal: options?.reveal },
+    );
   }
 
   async updateDatabase(uuid: string, data: UpdateDatabaseRequest): Promise<Database> {
-    const db = await this.request<Database>(`/databases/${uuid}`, {
+    const db = await this.request<Database>(`/databases/${pathSegment(uuid)}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
@@ -1680,25 +2061,25 @@ export class CoolifyClient {
       docker_cleanup: options?.dockerCleanup,
       delete_connected_networks: options?.deleteConnectedNetworks,
     });
-    return this.request<MessageResponse>(`/databases/${uuid}${query}`, {
+    return this.request<MessageResponse>(`/databases/${pathSegment(uuid)}${query}`, {
       method: 'DELETE',
     });
   }
 
   async startDatabase(uuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/start`, {
+    return this.request<MessageResponse>(`/databases/${pathSegment(uuid)}/start`, {
       method: 'POST',
     });
   }
 
   async stopDatabase(uuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/stop`, {
+    return this.request<MessageResponse>(`/databases/${pathSegment(uuid)}/stop`, {
       method: 'POST',
     });
   }
 
   async restartDatabase(uuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/restart`, {
+    return this.request<MessageResponse>(`/databases/${pathSegment(uuid)}/restart`, {
       method: 'POST',
     });
   }
@@ -1769,12 +2150,14 @@ export class CoolifyClient {
       page: options?.page,
       per_page: options?.per_page,
     });
-    const services = await this.request<Service[]>(`/services${query}`);
+    const services = await this.request<Service[]>(`/services${query}`, {
+      signal: options?.signal,
+    });
     return options?.summary && Array.isArray(services) ? services.map(toServiceSummary) : services;
   }
 
   async getService(uuid: string, options?: { reveal?: boolean }): Promise<Service> {
-    return this.request<Service>(`/services/${uuid}`, {}, { reveal: options?.reveal });
+    return this.request<Service>(`/services/${pathSegment(uuid)}`, {}, { reveal: options?.reveal });
   }
 
   async createService(data: CreateServiceRequest): Promise<ServiceCreateResponse> {
@@ -1793,7 +2176,7 @@ export class CoolifyClient {
     if (payload.docker_compose_raw) {
       payload.docker_compose_raw = toBase64(payload.docker_compose_raw);
     }
-    const service = await this.request<Service>(`/services/${uuid}`, {
+    const service = await this.request<Service>(`/services/${pathSegment(uuid)}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
     });
@@ -1809,10 +2192,13 @@ export class CoolifyClient {
     const query = this.buildQueryString({
       force_domain_override: options?.forceDomainOverride,
     });
-    return this.request<Application>(`/services/${serviceUuid}/applications/${appUuid}${query}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    });
+    return this.request<Application>(
+      `/services/${pathSegment(serviceUuid)}/applications/${pathSegment(appUuid)}${query}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      },
+    );
   }
 
   async startServiceApplication(
@@ -1825,7 +2211,7 @@ export class CoolifyClient {
       latest: options?.latest,
     });
     return this.request<MessageResponse>(
-      `/services/${serviceUuid}/applications/${appUuid}/start${query}`,
+      `/services/${pathSegment(serviceUuid)}/applications/${pathSegment(appUuid)}/start${query}`,
       {
         method: 'POST',
       },
@@ -1833,14 +2219,17 @@ export class CoolifyClient {
   }
 
   async stopServiceApplication(serviceUuid: string, appUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${serviceUuid}/applications/${appUuid}/stop`, {
-      method: 'POST',
-    });
+    return this.request<MessageResponse>(
+      `/services/${pathSegment(serviceUuid)}/applications/${pathSegment(appUuid)}/stop`,
+      {
+        method: 'POST',
+      },
+    );
   }
 
   async restartServiceApplication(serviceUuid: string, appUuid: string): Promise<MessageResponse> {
     return this.request<MessageResponse>(
-      `/services/${serviceUuid}/applications/${appUuid}/restart`,
+      `/services/${pathSegment(serviceUuid)}/applications/${pathSegment(appUuid)}/restart`,
       {
         method: 'POST',
       },
@@ -1854,7 +2243,7 @@ export class CoolifyClient {
       docker_cleanup: options?.dockerCleanup,
       delete_connected_networks: options?.deleteConnectedNetworks,
     });
-    return this.request<MessageResponse>(`/services/${uuid}${query}`, {
+    return this.request<MessageResponse>(`/services/${pathSegment(uuid)}${query}`, {
       method: 'DELETE',
     });
   }
@@ -1863,13 +2252,13 @@ export class CoolifyClient {
   // POST since well before it (`Route::match(['get','post'])` in v4.1 and older),
   // so POST is safe unconditionally — no fallback needed.
   async startService(uuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/start`, {
+    return this.request<MessageResponse>(`/services/${pathSegment(uuid)}/start`, {
       method: 'POST',
     });
   }
 
   async stopService(uuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/stop`, {
+    return this.request<MessageResponse>(`/services/${pathSegment(uuid)}/stop`, {
       method: 'POST',
     });
   }
@@ -1878,7 +2267,7 @@ export class CoolifyClient {
     // `latest` stays a query param: upstream reads it via `$request->boolean('latest')`,
     // which draws from the unified input bag, so it works on POST unchanged.
     const qs = pullLatest ? '?latest=true' : '';
-    return this.request<MessageResponse>(`/services/${uuid}/restart${qs}`, {
+    return this.request<MessageResponse>(`/services/${pathSegment(uuid)}/restart${qs}`, {
       method: 'POST',
     });
   }
@@ -1898,28 +2287,33 @@ export class CoolifyClient {
     uuid: string,
     options?: { reveal?: boolean },
   ): Promise<EnvironmentVariable[]> {
-    const envVars = await this.request<EnvironmentVariable[]>(`/services/${uuid}/envs`);
+    const envVars = await this.request<EnvironmentVariable[]>(
+      `/services/${pathSegment(uuid)}/envs`,
+    );
     return options?.reveal === true ? envVars : envVars.map(maskEnvVar);
   }
 
   async createServiceEnvVar(uuid: string, data: CreateEnvVarRequest): Promise<UuidResponse> {
-    return this.request<UuidResponse>(`/services/${uuid}/envs`, {
+    return this.request<UuidResponse>(`/services/${pathSegment(uuid)}/envs`, {
       method: 'POST',
       body: JSON.stringify(cleanRequestData(data)),
     });
   }
 
   async updateServiceEnvVar(uuid: string, data: UpdateEnvVarRequest): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/envs`, {
+    return this.request<MessageResponse>(`/services/${pathSegment(uuid)}/envs`, {
       method: 'PATCH',
       body: JSON.stringify(cleanRequestData(data)),
     });
   }
 
   async deleteServiceEnvVar(uuid: string, envUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/envs/${envUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/services/${pathSegment(uuid)}/envs/${pathSegment(envUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   // ===========================================================================
@@ -1927,21 +2321,21 @@ export class CoolifyClient {
   // ===========================================================================
 
   async cloneApplication(uuid: string, data: CloneResourceRequest): Promise<CloneResourceResponse> {
-    return this.request<CloneResourceResponse>(`/applications/${uuid}/clone`, {
+    return this.request<CloneResourceResponse>(`/applications/${pathSegment(uuid)}/clone`, {
       method: 'POST',
       body: JSON.stringify(cleanRequestData(data)),
     });
   }
 
   async cloneDatabase(uuid: string, data: CloneResourceRequest): Promise<CloneResourceResponse> {
-    return this.request<CloneResourceResponse>(`/databases/${uuid}/clone`, {
+    return this.request<CloneResourceResponse>(`/databases/${pathSegment(uuid)}/clone`, {
       method: 'POST',
       body: JSON.stringify(cleanRequestData(data)),
     });
   }
 
   async cloneService(uuid: string, data: CloneResourceRequest): Promise<CloneResourceResponse> {
-    return this.request<CloneResourceResponse>(`/services/${uuid}/clone`, {
+    return this.request<CloneResourceResponse>(`/services/${pathSegment(uuid)}/clone`, {
       method: 'POST',
       body: JSON.stringify(cleanRequestData(data)),
     });
@@ -1956,7 +2350,9 @@ export class CoolifyClient {
       page: options?.page,
       per_page: options?.per_page,
     });
-    const deployments = await this.request<Deployment[]>(`/deployments${query}`);
+    const deployments = await this.request<Deployment[]>(`/deployments${query}`, {
+      signal: options?.signal,
+    });
     return options?.summary && Array.isArray(deployments)
       ? deployments.map(toDeploymentSummary)
       : deployments;
@@ -1966,7 +2362,7 @@ export class CoolifyClient {
     uuid: string,
     options?: { includeLogs?: boolean },
   ): Promise<DeploymentEssential> {
-    const deployment = await this.request<Deployment>(`/deployments/${uuid}`);
+    const deployment = await this.request<Deployment>(`/deployments/${pathSegment(uuid)}`);
     const essential = toDeploymentEssential(deployment);
     // Attach the raw log string (never the raw upstream object, which also embeds
     // the full application/server graph and secrets) onto the essential projection.
@@ -1979,14 +2375,98 @@ export class CoolifyClient {
   async deployByTagOrUuid(
     tagOrUuid: string,
     force: boolean = false,
+    pr?: number,
   ): Promise<DeployTriggerResponse> {
     // Detect if the value looks like a UUID or a tag name
     const param = this.isLikelyUuid(tagOrUuid) ? 'uuid' : 'tag';
+    // Coolify 400s on tag + pr; say why here rather than relay its message (#425).
+    if (pr !== undefined && param === 'tag') {
+      throw new Error(
+        `pr needs a single application uuid; "${tagOrUuid}" reads as a tag or name. ` +
+          'Look it up with `list_applications` and retry with the uuid.',
+      );
+    }
+    const prQuery = pr !== undefined ? `&pr=${pr}` : '';
     // POST required from v4.2 and accepted long before it (`match(['get','post'])`).
     return this.request<DeployTriggerResponse>(
-      `/deploy?${param}=${encodeURIComponent(tagOrUuid)}&force=${force}`,
+      `/deploy?${param}=${encodeURIComponent(tagOrUuid)}&force=${force}${prQuery}`,
       { method: 'POST' },
     );
+  }
+
+  // ===========================================================================
+  // Rollback (#442, Coolify 4.3+)
+  // ===========================================================================
+
+  /**
+   * At most 20 images, newest first as Coolify lists them, with the rest
+   * counted: a long image history is an unbounded response otherwise.
+   */
+  async listRollbackImages(appUuid: string): Promise<RollbackImages & { omitted?: number }> {
+    const result = await this.request<RollbackImages>(
+      `/applications/${pathSegment(appUuid)}/rollback-images`,
+    );
+    const images = result.images ?? [];
+    return images.length > 20
+      ? { ...result, images: images.slice(0, 20), omitted: images.length - 20 }
+      : { ...result, images };
+  }
+
+  /**
+   * Queue a rollback deployment to a previous image tag.
+   *
+   * Upstream accepts any git-ref-shaped string, so a guessed tag queues a
+   * deployment that fails at build time. The tag is checked against
+   * `rollback-images` first, but only when that list has entries: Coolify
+   * returns an empty list whenever it cannot inspect the server, so empty
+   * means "unknown", never "none", and must not block a real rollback.
+   *
+   * The same goes for the check itself failing (a 500, a timeout): that is
+   * unknown too, so the rollback goes ahead. Only a 404 stops it, because
+   * that means the route does not exist (Coolify before 4.3) and the rollback
+   * route will not either.
+   *
+   * Tags reach the model in the refusal below. They are sha-shaped image tags
+   * from the server, not free text, so they are not framed as untrusted.
+   *
+   * The response is reshaped to `/deploy`'s `{ deployments: [...] }` so the
+   * deploy tool handles both, `wait` included, the same way.
+   */
+  async rollbackApplication(appUuid: string, tag: string): Promise<DeployTriggerResponse> {
+    if (!this.isLikelyUuid(appUuid)) {
+      throw new Error(
+        `rollback_to needs an application uuid; "${appUuid}" reads as a tag or name. ` +
+          'Look it up with `list_applications` and retry with the uuid.',
+      );
+    }
+    let tags: string[] = [];
+    try {
+      const { images } = await this.listRollbackImages(appUuid);
+      tags = (images ?? []).map((image) => image.tag).filter(Boolean);
+    } catch (error) {
+      if (error instanceof CoolifyApiError && error.status === 404) throw error;
+    }
+    if (tags.length > 0 && !tags.includes(tag)) {
+      const shown =
+        tags.slice(0, 10).join(', ') + (tags.length > 10 ? `, and ${tags.length - 10} more` : '');
+      throw new Error(
+        `"${tag}" is not a rollback image for this application. Available: ${shown}.`,
+      );
+    }
+    const result = await this.request<{ message?: string; deployment_uuid?: string }>(
+      `/applications/${pathSegment(appUuid)}/rollback`,
+      { method: 'POST', body: JSON.stringify({ commit: tag }) },
+    );
+    return {
+      message: result.message,
+      deployments: [
+        {
+          message: result.message,
+          resource_uuid: appUuid,
+          ...(result.deployment_uuid && { deployment_uuid: result.deployment_uuid }),
+        },
+      ],
+    };
   }
 
   /**
@@ -2013,7 +2493,7 @@ export class CoolifyClient {
         ? `?skip=${(page - 1) * perPage}&take=${perPage}`
         : '';
     const envelope = await this.request<{ count: number; deployments: Deployment[] }>(
-      `/deployments/applications/${appUuid}${query}`,
+      `/deployments/applications/${pathSegment(appUuid)}${query}`,
     );
     const deployments = Array.isArray(envelope?.deployments) ? envelope.deployments : [];
     return {
@@ -2028,20 +2508,6 @@ export class CoolifyClient {
     };
   }
 
-  async listApplicationRollbackImages(uuid: string): Promise<RollbackImagesResponse> {
-    return this.request<RollbackImagesResponse>(`/applications/${uuid}/rollback-images`);
-  }
-
-  async rollbackApplication(
-    uuid: string,
-    data: RollbackApplicationRequest,
-  ): Promise<RollbackApplicationResponse> {
-    return this.request<RollbackApplicationResponse>(`/applications/${uuid}/rollback`, {
-      method: 'POST',
-      body: JSON.stringify(data),
-    });
-  }
-
   // ===========================================================================
   // Team endpoints
   // ===========================================================================
@@ -2051,11 +2517,11 @@ export class CoolifyClient {
   }
 
   async getTeam(id: number): Promise<Team> {
-    return this.request<Team>(`/teams/${id}`);
+    return this.request<Team>(`/teams/${pathSegment(id)}`);
   }
 
   async getTeamMembers(id: number): Promise<TeamMember[]> {
-    return this.request<TeamMember[]>(`/teams/${id}/members`);
+    return this.request<TeamMember[]>(`/teams/${pathSegment(id)}/members`);
   }
 
   // `/teams/current` is gone from the vendored spec (now `/team`, 4.3+) but
@@ -2093,15 +2559,18 @@ export class CoolifyClient {
     data: UpdateSharedEnvRequest,
     options?: { reveal?: boolean },
   ): Promise<SharedEnvironmentVariable> {
-    const envVar = await this.request<SharedEnvironmentVariable>(`/team/envs/${envId}`, {
-      method: 'PATCH',
-      body: JSON.stringify(cleanRequestData(data)),
-    });
+    const envVar = await this.request<SharedEnvironmentVariable>(
+      `/team/envs/${pathSegment(envId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(cleanRequestData(data)),
+      },
+    );
     return options?.reveal === true ? envVar : maskSharedEnvVar(envVar);
   }
 
   async deleteTeamSharedEnvVar(envId: number): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/team/envs/${envId}`, { method: 'DELETE' });
+    return this.request<MessageResponse>(`/team/envs/${pathSegment(envId)}`, { method: 'DELETE' });
   }
 
   async listProjectSharedEnvVars(
@@ -2109,7 +2578,7 @@ export class CoolifyClient {
     options?: { reveal?: boolean },
   ): Promise<SharedEnvironmentVariable[]> {
     const envVars = await this.request<SharedEnvironmentVariable[]>(
-      `/projects/${projectUuid}/envs`,
+      `/projects/${pathSegment(projectUuid)}/envs`,
     );
     return options?.reveal === true ? envVars : envVars.map(maskSharedEnvVar);
   }
@@ -2118,7 +2587,7 @@ export class CoolifyClient {
     projectUuid: string,
     data: CreateSharedEnvRequest,
   ): Promise<CreateSharedEnvResponse> {
-    return this.request<CreateSharedEnvResponse>(`/projects/${projectUuid}/envs`, {
+    return this.request<CreateSharedEnvResponse>(`/projects/${pathSegment(projectUuid)}/envs`, {
       method: 'POST',
       body: JSON.stringify(cleanRequestData(data)),
     });
@@ -2131,7 +2600,7 @@ export class CoolifyClient {
     options?: { reveal?: boolean },
   ): Promise<SharedEnvironmentVariable> {
     const envVar = await this.request<SharedEnvironmentVariable>(
-      `/projects/${projectUuid}/envs/${envId}`,
+      `/projects/${pathSegment(projectUuid)}/envs/${pathSegment(envId)}`,
       {
         method: 'PATCH',
         body: JSON.stringify(cleanRequestData(data)),
@@ -2141,9 +2610,12 @@ export class CoolifyClient {
   }
 
   async deleteProjectSharedEnvVar(projectUuid: string, envId: number): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/projects/${projectUuid}/envs/${envId}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/projects/${pathSegment(projectUuid)}/envs/${pathSegment(envId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   async listEnvironmentSharedEnvVars(
@@ -2152,7 +2624,7 @@ export class CoolifyClient {
     options?: { reveal?: boolean },
   ): Promise<SharedEnvironmentVariable[]> {
     const envVars = await this.request<SharedEnvironmentVariable[]>(
-      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs`,
+      `/projects/${pathSegment(projectUuid)}/environments/${pathSegment(environmentNameOrUuid)}/envs`,
     );
     return options?.reveal === true ? envVars : envVars.map(maskSharedEnvVar);
   }
@@ -2163,7 +2635,7 @@ export class CoolifyClient {
     data: CreateSharedEnvRequest,
   ): Promise<CreateSharedEnvResponse> {
     return this.request<CreateSharedEnvResponse>(
-      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs`,
+      `/projects/${pathSegment(projectUuid)}/environments/${pathSegment(environmentNameOrUuid)}/envs`,
       {
         method: 'POST',
         body: JSON.stringify(cleanRequestData(data)),
@@ -2179,7 +2651,7 @@ export class CoolifyClient {
     options?: { reveal?: boolean },
   ): Promise<SharedEnvironmentVariable> {
     const envVar = await this.request<SharedEnvironmentVariable>(
-      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs/${envId}`,
+      `/projects/${pathSegment(projectUuid)}/environments/${pathSegment(environmentNameOrUuid)}/envs/${pathSegment(envId)}`,
       {
         method: 'PATCH',
         body: JSON.stringify(cleanRequestData(data)),
@@ -2194,7 +2666,7 @@ export class CoolifyClient {
     envId: number,
   ): Promise<MessageResponse> {
     return this.request<MessageResponse>(
-      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs/${envId}`,
+      `/projects/${pathSegment(projectUuid)}/environments/${pathSegment(environmentNameOrUuid)}/envs/${pathSegment(envId)}`,
       { method: 'DELETE' },
     );
   }
@@ -2203,7 +2675,9 @@ export class CoolifyClient {
     serverUuid: string,
     options?: { reveal?: boolean },
   ): Promise<SharedEnvironmentVariable[]> {
-    const envVars = await this.request<SharedEnvironmentVariable[]>(`/servers/${serverUuid}/envs`);
+    const envVars = await this.request<SharedEnvironmentVariable[]>(
+      `/servers/${pathSegment(serverUuid)}/envs`,
+    );
     return options?.reveal === true ? envVars : envVars.map(maskSharedEnvVar);
   }
 
@@ -2211,7 +2685,7 @@ export class CoolifyClient {
     serverUuid: string,
     data: CreateSharedEnvRequest,
   ): Promise<CreateSharedEnvResponse> {
-    return this.request<CreateSharedEnvResponse>(`/servers/${serverUuid}/envs`, {
+    return this.request<CreateSharedEnvResponse>(`/servers/${pathSegment(serverUuid)}/envs`, {
       method: 'POST',
       body: JSON.stringify(cleanRequestData(data)),
     });
@@ -2224,7 +2698,7 @@ export class CoolifyClient {
     options?: { reveal?: boolean },
   ): Promise<SharedEnvironmentVariable> {
     const envVar = await this.request<SharedEnvironmentVariable>(
-      `/servers/${serverUuid}/envs/${envId}`,
+      `/servers/${pathSegment(serverUuid)}/envs/${pathSegment(envId)}`,
       {
         method: 'PATCH',
         body: JSON.stringify(cleanRequestData(data)),
@@ -2234,9 +2708,12 @@ export class CoolifyClient {
   }
 
   async deleteServerSharedEnvVar(serverUuid: string, envId: number): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/servers/${serverUuid}/envs/${envId}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/servers/${pathSegment(serverUuid)}/envs/${pathSegment(envId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   // ===========================================================================
@@ -2248,7 +2725,7 @@ export class CoolifyClient {
   }
 
   async getPrivateKey(uuid: string): Promise<PrivateKey> {
-    return this.request<PrivateKey>(`/security/keys/${uuid}`);
+    return this.request<PrivateKey>(`/security/keys/${pathSegment(uuid)}`);
   }
 
   async createPrivateKey(data: CreatePrivateKeyRequest): Promise<UuidResponse> {
@@ -2260,7 +2737,7 @@ export class CoolifyClient {
   }
 
   async updatePrivateKey(uuid: string, data: UpdatePrivateKeyRequest): Promise<PrivateKey> {
-    const key = await this.request<PrivateKey>(`/security/keys/${uuid}`, {
+    const key = await this.request<PrivateKey>(`/security/keys/${pathSegment(uuid)}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
@@ -2268,7 +2745,7 @@ export class CoolifyClient {
   }
 
   async deletePrivateKey(uuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/security/keys/${uuid}`, {
+    return this.request<MessageResponse>(`/security/keys/${pathSegment(uuid)}`, {
       method: 'DELETE',
     });
   }
@@ -2278,7 +2755,7 @@ export class CoolifyClient {
   // ===========================================================================
 
   async listGitHubApps(options?: ListOptions): Promise<GitHubApp[] | GitHubAppSummary[]> {
-    const apps = await this.request<GitHubApp[]>('/github-apps');
+    const apps = await this.request<GitHubApp[]>('/github-apps', { signal: options?.signal });
     return options?.summary && Array.isArray(apps) ? apps.map(toGitHubAppSummary) : apps;
   }
 
@@ -2293,14 +2770,14 @@ export class CoolifyClient {
     id: number,
     data: UpdateGitHubAppRequest,
   ): Promise<GitHubAppUpdateResponse> {
-    return this.request<GitHubAppUpdateResponse>(`/github-apps/${id}`, {
+    return this.request<GitHubAppUpdateResponse>(`/github-apps/${pathSegment(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(cleanRequestData(data)),
     });
   }
 
   async deleteGitHubApp(id: number): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/github-apps/${id}`, {
+    return this.request<MessageResponse>(`/github-apps/${pathSegment(id)}`, {
       method: 'DELETE',
     });
   }
@@ -2314,7 +2791,7 @@ export class CoolifyClient {
   }
 
   async getCloudToken(uuid: string): Promise<CloudToken> {
-    return this.request<CloudToken>(`/cloud-tokens/${uuid}`);
+    return this.request<CloudToken>(`/cloud-tokens/${pathSegment(uuid)}`);
   }
 
   async createCloudToken(data: CreateCloudTokenRequest): Promise<UuidResponse> {
@@ -2325,20 +2802,22 @@ export class CoolifyClient {
   }
 
   async updateCloudToken(uuid: string, data: UpdateCloudTokenRequest): Promise<CloudToken> {
-    return this.request<CloudToken>(`/cloud-tokens/${uuid}`, {
+    return this.request<CloudToken>(`/cloud-tokens/${pathSegment(uuid)}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
   }
 
   async deleteCloudToken(uuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/cloud-tokens/${uuid}`, {
+    return this.request<MessageResponse>(`/cloud-tokens/${pathSegment(uuid)}`, {
       method: 'DELETE',
     });
   }
 
   async validateCloudToken(uuid: string): Promise<CloudTokenValidation> {
-    return this.request<CloudTokenValidation>(`/cloud-tokens/${uuid}/validate`, { method: 'POST' });
+    return this.request<CloudTokenValidation>(`/cloud-tokens/${pathSegment(uuid)}/validate`, {
+      method: 'POST',
+    });
   }
 
   // ===========================================================================
@@ -2346,16 +2825,18 @@ export class CoolifyClient {
   // ===========================================================================
 
   async listDatabaseBackups(databaseUuid: string): Promise<DatabaseBackup[]> {
-    return this.request<DatabaseBackup[]>(`/databases/${databaseUuid}/backups`);
+    return this.request<DatabaseBackup[]>(`/databases/${pathSegment(databaseUuid)}/backups`);
   }
 
   async getDatabaseBackup(databaseUuid: string, backupUuid: string): Promise<DatabaseBackup> {
-    return this.request<DatabaseBackup>(`/databases/${databaseUuid}/backups/${backupUuid}`);
+    return this.request<DatabaseBackup>(
+      `/databases/${pathSegment(databaseUuid)}/backups/${pathSegment(backupUuid)}`,
+    );
   }
 
   async listBackupExecutions(databaseUuid: string, backupUuid: string): Promise<BackupExecution[]> {
     return this.request<BackupExecution[]>(
-      `/databases/${databaseUuid}/backups/${backupUuid}/executions`,
+      `/databases/${pathSegment(databaseUuid)}/backups/${pathSegment(backupUuid)}/executions`,
     );
   }
 
@@ -2365,7 +2846,7 @@ export class CoolifyClient {
     executionUuid: string,
   ): Promise<BackupExecution> {
     return this.request<BackupExecution>(
-      `/databases/${databaseUuid}/backups/${backupUuid}/executions/${executionUuid}`,
+      `/databases/${pathSegment(databaseUuid)}/backups/${pathSegment(backupUuid)}/executions/${pathSegment(executionUuid)}`,
     );
   }
 
@@ -2373,7 +2854,7 @@ export class CoolifyClient {
     databaseUuid: string,
     data: CreateDatabaseBackupRequest,
   ): Promise<DatabaseBackup> {
-    return this.request<DatabaseBackup>(`/databases/${databaseUuid}/backups`, {
+    return this.request<DatabaseBackup>(`/databases/${pathSegment(databaseUuid)}/backups`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
@@ -2384,16 +2865,22 @@ export class CoolifyClient {
     backupUuid: string,
     data: UpdateDatabaseBackupRequest,
   ): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${databaseUuid}/backups/${backupUuid}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    });
+    return this.request<MessageResponse>(
+      `/databases/${pathSegment(databaseUuid)}/backups/${pathSegment(backupUuid)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      },
+    );
   }
 
   async deleteDatabaseBackup(databaseUuid: string, backupUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${databaseUuid}/backups/${backupUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/databases/${pathSegment(databaseUuid)}/backups/${pathSegment(backupUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   // ===========================================================================
@@ -2401,14 +2888,14 @@ export class CoolifyClient {
   // ===========================================================================
 
   async listApplicationStorages(uuid: string): Promise<StorageListResponse> {
-    return this.request<StorageListResponse>(`/applications/${uuid}/storages`);
+    return this.request<StorageListResponse>(`/applications/${pathSegment(uuid)}/storages`);
   }
 
   async createApplicationStorage(
     uuid: string,
     data: CreateStorageRequest,
   ): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/applications/${uuid}/storages`, {
+    return this.request<MessageResponse>(`/applications/${pathSegment(uuid)}/storages`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
@@ -2418,7 +2905,7 @@ export class CoolifyClient {
     uuid: string,
     data: UpdateStorageRequest,
   ): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/applications/${uuid}/storages`, {
+    return this.request<MessageResponse>(`/applications/${pathSegment(uuid)}/storages`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
@@ -2448,7 +2935,7 @@ export class CoolifyClient {
     schedule: VolumeBackupScheduleRequest,
   ): Promise<VolumeBackupScheduleResponse> {
     return this.request<VolumeBackupScheduleResponse>(
-      `/applications/${uuid}/storages/${storageUuid}/backups`,
+      `/applications/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}/backups`,
       { method: 'PUT', body: JSON.stringify(cleanRequestData(schedule)) },
     );
   }
@@ -2459,7 +2946,7 @@ export class CoolifyClient {
     schedule: VolumeBackupScheduleRequest,
   ): Promise<VolumeBackupScheduleResponse> {
     return this.request<VolumeBackupScheduleResponse>(
-      `/databases/${uuid}/storages/${storageUuid}/backups`,
+      `/databases/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}/backups`,
       { method: 'PUT', body: JSON.stringify(cleanRequestData(schedule)) },
     );
   }
@@ -2470,7 +2957,7 @@ export class CoolifyClient {
     schedule: VolumeBackupScheduleRequest,
   ): Promise<VolumeBackupScheduleResponse> {
     return this.request<VolumeBackupScheduleResponse>(
-      `/services/${uuid}/storages/${storageUuid}/backups`,
+      `/services/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}/backups`,
       { method: 'PUT', body: JSON.stringify(cleanRequestData(schedule)) },
     );
   }
@@ -2479,46 +2966,64 @@ export class CoolifyClient {
     uuid: string,
     storageUuid: string,
   ): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/applications/${uuid}/storages/${storageUuid}/backups`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/applications/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}/backups`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   async deleteDatabaseStorageBackup(uuid: string, storageUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/storages/${storageUuid}/backups`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/databases/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}/backups`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   async deleteServiceStorageBackup(uuid: string, storageUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/storages/${storageUuid}/backups`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/services/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}/backups`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   async runApplicationStorageBackup(uuid: string, storageUuid: string): Promise<MessageResponse> {
     return this.request<MessageResponse>(
-      `/applications/${uuid}/storages/${storageUuid}/backups/run`,
+      `/applications/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}/backups/run`,
       { method: 'POST' },
     );
   }
 
   async runDatabaseStorageBackup(uuid: string, storageUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/storages/${storageUuid}/backups/run`, {
-      method: 'POST',
-    });
+    return this.request<MessageResponse>(
+      `/databases/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}/backups/run`,
+      {
+        method: 'POST',
+      },
+    );
   }
 
   async runServiceStorageBackup(uuid: string, storageUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/storages/${storageUuid}/backups/run`, {
-      method: 'POST',
-    });
+    return this.request<MessageResponse>(
+      `/services/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}/backups/run`,
+      {
+        method: 'POST',
+      },
+    );
   }
 
   async deleteApplicationStorage(uuid: string, storageUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/applications/${uuid}/storages/${storageUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/applications/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   // ===========================================================================
@@ -2526,14 +3031,14 @@ export class CoolifyClient {
   // ===========================================================================
 
   async listApplicationScheduledTasks(uuid: string): Promise<ScheduledTask[]> {
-    return this.request<ScheduledTask[]>(`/applications/${uuid}/scheduled-tasks`);
+    return this.request<ScheduledTask[]>(`/applications/${pathSegment(uuid)}/scheduled-tasks`);
   }
 
   async createApplicationScheduledTask(
     uuid: string,
     data: CreateScheduledTaskRequest,
   ): Promise<ScheduledTask> {
-    return this.request<ScheduledTask>(`/applications/${uuid}/scheduled-tasks`, {
+    return this.request<ScheduledTask>(`/applications/${pathSegment(uuid)}/scheduled-tasks`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
@@ -2544,16 +3049,22 @@ export class CoolifyClient {
     taskUuid: string,
     data: UpdateScheduledTaskRequest,
   ): Promise<ScheduledTask> {
-    return this.request<ScheduledTask>(`/applications/${uuid}/scheduled-tasks/${taskUuid}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    });
+    return this.request<ScheduledTask>(
+      `/applications/${pathSegment(uuid)}/scheduled-tasks/${pathSegment(taskUuid)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      },
+    );
   }
 
   async deleteApplicationScheduledTask(uuid: string, taskUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/applications/${uuid}/scheduled-tasks/${taskUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/applications/${pathSegment(uuid)}/scheduled-tasks/${pathSegment(taskUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   async listApplicationScheduledTaskExecutions(
@@ -2561,13 +3072,13 @@ export class CoolifyClient {
     taskUuid: string,
   ): Promise<ScheduledTaskExecution[]> {
     return this.request<ScheduledTaskExecution[]>(
-      `/applications/${uuid}/scheduled-tasks/${taskUuid}/executions`,
+      `/applications/${pathSegment(uuid)}/scheduled-tasks/${pathSegment(taskUuid)}/executions`,
     );
   }
 
   async executeApplicationScheduledTask(uuid: string, taskUuid: string): Promise<MessageResponse> {
     return this.request<MessageResponse>(
-      `/applications/${uuid}/scheduled-tasks/${taskUuid}/execute`,
+      `/applications/${pathSegment(uuid)}/scheduled-tasks/${pathSegment(taskUuid)}/execute`,
       { method: 'POST' },
     );
   }
@@ -2577,9 +3088,12 @@ export class CoolifyClient {
   // ===========================================================================
 
   async deleteApplicationPreview(uuid: string, pullRequestId: number): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/applications/${uuid}/previews/${pullRequestId}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/applications/${pathSegment(uuid)}/previews/${pathSegment(pullRequestId)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   // ===========================================================================
@@ -2599,19 +3113,21 @@ export class CoolifyClient {
     uuid: string,
     options?: { reveal?: boolean },
   ): Promise<EnvironmentVariable[]> {
-    const envVars = await this.request<EnvironmentVariable[]>(`/databases/${uuid}/envs`);
+    const envVars = await this.request<EnvironmentVariable[]>(
+      `/databases/${pathSegment(uuid)}/envs`,
+    );
     return options?.reveal === true ? envVars : envVars.map(maskEnvVar);
   }
 
   async createDatabaseEnvVar(uuid: string, data: CreateEnvVarRequest): Promise<UuidResponse> {
-    return this.request<UuidResponse>(`/databases/${uuid}/envs`, {
+    return this.request<UuidResponse>(`/databases/${pathSegment(uuid)}/envs`, {
       method: 'POST',
       body: JSON.stringify(cleanRequestData(data)),
     });
   }
 
   async updateDatabaseEnvVar(uuid: string, data: UpdateEnvVarRequest): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/envs`, {
+    return this.request<MessageResponse>(`/databases/${pathSegment(uuid)}/envs`, {
       method: 'PATCH',
       body: JSON.stringify(cleanRequestData(data)),
     });
@@ -2621,16 +3137,19 @@ export class CoolifyClient {
     uuid: string,
     data: BulkUpdateEnvVarsRequest,
   ): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/envs/bulk`, {
+    return this.request<MessageResponse>(`/databases/${pathSegment(uuid)}/envs/bulk`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
   }
 
   async deleteDatabaseEnvVar(uuid: string, envUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/envs/${envUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/databases/${pathSegment(uuid)}/envs/${pathSegment(envUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   // ===========================================================================
@@ -2638,27 +3157,30 @@ export class CoolifyClient {
   // ===========================================================================
 
   async listDatabaseStorages(uuid: string): Promise<StorageListResponse> {
-    return this.request<StorageListResponse>(`/databases/${uuid}/storages`);
+    return this.request<StorageListResponse>(`/databases/${pathSegment(uuid)}/storages`);
   }
 
   async createDatabaseStorage(uuid: string, data: CreateStorageRequest): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/storages`, {
+    return this.request<MessageResponse>(`/databases/${pathSegment(uuid)}/storages`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
   }
 
   async updateDatabaseStorage(uuid: string, data: UpdateStorageRequest): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/storages`, {
+    return this.request<MessageResponse>(`/databases/${pathSegment(uuid)}/storages`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
   }
 
   async deleteDatabaseStorage(uuid: string, storageUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/databases/${uuid}/storages/${storageUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/databases/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   // ===========================================================================
@@ -2671,7 +3193,7 @@ export class CoolifyClient {
     executionUuid: string,
   ): Promise<MessageResponse> {
     return this.request<MessageResponse>(
-      `/databases/${databaseUuid}/backups/${backupUuid}/executions/${executionUuid}`,
+      `/databases/${pathSegment(databaseUuid)}/backups/${pathSegment(backupUuid)}/executions/${pathSegment(executionUuid)}`,
       { method: 'DELETE' },
     );
   }
@@ -2684,7 +3206,7 @@ export class CoolifyClient {
     uuid: string,
     data: BulkUpdateEnvVarsRequest,
   ): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/envs/bulk`, {
+    return this.request<MessageResponse>(`/services/${pathSegment(uuid)}/envs/bulk`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
@@ -2695,27 +3217,30 @@ export class CoolifyClient {
   // ===========================================================================
 
   async listServiceStorages(uuid: string): Promise<StorageListResponse> {
-    return this.request<StorageListResponse>(`/services/${uuid}/storages`);
+    return this.request<StorageListResponse>(`/services/${pathSegment(uuid)}/storages`);
   }
 
   async createServiceStorage(uuid: string, data: CreateStorageRequest): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/storages`, {
+    return this.request<MessageResponse>(`/services/${pathSegment(uuid)}/storages`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
   }
 
   async updateServiceStorage(uuid: string, data: UpdateStorageRequest): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/storages`, {
+    return this.request<MessageResponse>(`/services/${pathSegment(uuid)}/storages`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
   }
 
   async deleteServiceStorage(uuid: string, storageUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/storages/${storageUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/services/${pathSegment(uuid)}/storages/${pathSegment(storageUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   // ===========================================================================
@@ -2723,14 +3248,14 @@ export class CoolifyClient {
   // ===========================================================================
 
   async listServiceScheduledTasks(uuid: string): Promise<ScheduledTask[]> {
-    return this.request<ScheduledTask[]>(`/services/${uuid}/scheduled-tasks`);
+    return this.request<ScheduledTask[]>(`/services/${pathSegment(uuid)}/scheduled-tasks`);
   }
 
   async createServiceScheduledTask(
     uuid: string,
     data: CreateScheduledTaskRequest,
   ): Promise<ScheduledTask> {
-    return this.request<ScheduledTask>(`/services/${uuid}/scheduled-tasks`, {
+    return this.request<ScheduledTask>(`/services/${pathSegment(uuid)}/scheduled-tasks`, {
       method: 'POST',
       body: JSON.stringify(data),
     });
@@ -2741,16 +3266,22 @@ export class CoolifyClient {
     taskUuid: string,
     data: UpdateScheduledTaskRequest,
   ): Promise<ScheduledTask> {
-    return this.request<ScheduledTask>(`/services/${uuid}/scheduled-tasks/${taskUuid}`, {
-      method: 'PATCH',
-      body: JSON.stringify(data),
-    });
+    return this.request<ScheduledTask>(
+      `/services/${pathSegment(uuid)}/scheduled-tasks/${pathSegment(taskUuid)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(data),
+      },
+    );
   }
 
   async deleteServiceScheduledTask(uuid: string, taskUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/scheduled-tasks/${taskUuid}`, {
-      method: 'DELETE',
-    });
+    return this.request<MessageResponse>(
+      `/services/${pathSegment(uuid)}/scheduled-tasks/${pathSegment(taskUuid)}`,
+      {
+        method: 'DELETE',
+      },
+    );
   }
 
   async listServiceScheduledTaskExecutions(
@@ -2758,14 +3289,17 @@ export class CoolifyClient {
     taskUuid: string,
   ): Promise<ScheduledTaskExecution[]> {
     return this.request<ScheduledTaskExecution[]>(
-      `/services/${uuid}/scheduled-tasks/${taskUuid}/executions`,
+      `/services/${pathSegment(uuid)}/scheduled-tasks/${pathSegment(taskUuid)}/executions`,
     );
   }
 
   async executeServiceScheduledTask(uuid: string, taskUuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/services/${uuid}/scheduled-tasks/${taskUuid}/execute`, {
-      method: 'POST',
-    });
+    return this.request<MessageResponse>(
+      `/services/${pathSegment(uuid)}/scheduled-tasks/${pathSegment(taskUuid)}/execute`,
+      {
+        method: 'POST',
+      },
+    );
   }
 
   // ===========================================================================
@@ -2811,7 +3345,7 @@ export class CoolifyClient {
 
   async listGitHubAppRepositories(githubAppId: number): Promise<GitHubRepository[]> {
     const response = await this.request<{ repositories: GitHubRepository[] }>(
-      `/github-apps/${githubAppId}/repositories`,
+      `/github-apps/${pathSegment(githubAppId)}/repositories`,
     );
     return response.repositories ?? [];
   }
@@ -2822,7 +3356,7 @@ export class CoolifyClient {
     repo: string,
   ): Promise<GitHubBranch[]> {
     return this.request<GitHubBranch[]>(
-      `/github-apps/${githubAppId}/repositories/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches`,
+      `/github-apps/${pathSegment(githubAppId)}/repositories/${pathSegment(owner)}/${pathSegment(repo)}/branches`,
     );
   }
 
@@ -2894,7 +3428,7 @@ export class CoolifyClient {
   // ===========================================================================
 
   async cancelDeployment(uuid: string): Promise<MessageResponse> {
-    return this.request<MessageResponse>(`/deployments/${uuid}/cancel`, {
+    return this.request<MessageResponse>(`/deployments/${pathSegment(uuid)}/cancel`, {
       method: 'POST',
     });
   }
