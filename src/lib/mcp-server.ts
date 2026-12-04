@@ -935,13 +935,39 @@ export class CoolifyMcpServer extends McpServer {
     return buildActionEnvelope(
       fn,
       getActions && ((result: T) => this.availableActions(getActions(result))),
-      getPaginationFn,
+      getPaginationFn &&
+        ((result: T): ResponsePagination | undefined =>
+          this.paginationForInstance(getPaginationFn(result))),
     );
   }
 
-  /** Drop suggested actions naming a tool this server did not register. */
+  /**
+   * Drop suggested actions naming a tool this server did not register. In
+   * fleet mode, also name the instance: an action without it runs on the
+   * default instance, not the one the result came from.
+   */
   private availableActions(actions: ResponseAction[]): ResponseAction[] {
-    return actions.filter((action) => this.registeredTools.has(action.tool as ToolName));
+    return actions
+      .filter((action) => this.registeredTools.has(action.tool as ToolName))
+      .map((action) => ({ ...action, args: this.withInstance(action.args) }));
+  }
+
+  private paginationForInstance(
+    pagination: ResponsePagination | undefined,
+  ): ResponsePagination | undefined {
+    if (!pagination || !this.registry.isFleet) return pagination;
+    return {
+      ...(pagination.next && {
+        next: { ...pagination.next, args: this.withInstance(pagination.next.args) },
+      }),
+      ...(pagination.prev && {
+        prev: { ...pagination.prev, args: this.withInstance(pagination.prev.args) },
+      }),
+    };
+  }
+
+  private withInstance<A extends Record<string, string | number | boolean>>(args: A): A {
+    return this.registry.isFleet ? { ...args, instance: this.currentInstance.name } : args;
   }
 
   /**
@@ -3318,10 +3344,12 @@ export class CoolifyMcpServer extends McpServer {
           if (
             reveal === true &&
             variables.length > 0 &&
-            variables.every((v) => v.value === undefined || v.value === null)
+            // Coolify withholds a value by leaving the field out; a present
+            // null is a stored empty value and is returned as is.
+            variables.every((v) => v.value === undefined)
           ) {
             throw new Error(
-              'Coolify did not return the requested shared variable value. The token needs read:sensitive permission (and the owner/admin role on newer Coolify versions).',
+              'Coolify did not return the requested shared variable value. Either the token needs read:sensitive permission (and the owner/admin role on newer Coolify versions), or the variable is locked with is_shown_once.',
             );
           }
         };

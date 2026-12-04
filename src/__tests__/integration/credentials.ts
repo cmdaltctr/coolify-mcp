@@ -57,18 +57,35 @@ export function resolveLiveCredentials(
 /**
  * The message a suite fails with when Coolify refuses the token. Names the
  * file and variable the token came from, because "HTTP 401" alone sent a
- * debugging session after the wrong file.
+ * debugging session after the wrong file. A 403 means the token was accepted
+ * but the request was not allowed (API disabled, IP not allowed, or missing
+ * abilities), so it passes on Coolify's own reason instead of blaming the token.
  */
-export function tokenRejectedMessage(status: number, credentials: LiveCredentials): string {
+export function tokenRejectedMessage(
+  status: number,
+  credentials: LiveCredentials,
+  serverMessage?: string,
+): string {
   let host = credentials.url.value ?? '';
   try {
     host = new URL(host).host;
   } catch {
     // Keep the raw value; it is still the best clue available.
   }
+  const sources =
+    `Token came from ${credentials.token.source}, URL from ${credentials.url.source}. ` +
+    'Note that .env overrides the shell.';
+  if (status === 403) {
+    const reason = serverMessage ? ` Coolify said: "${serverMessage.slice(0, 200)}".` : '';
+    return (
+      `Coolify at ${host} accepted the token but refused the request (HTTP ${status}).${reason} ` +
+      'Check that the API is enabled, this IP is allowed, and the token has the needed abilities. ' +
+      sources
+    );
+  }
   return (
     `Coolify at ${host} rejected the token from ${credentials.token.source} (HTTP ${status}). ` +
     'The token is wrong, revoked, or belongs to a different Coolify instance. ' +
-    `URL came from ${credentials.url.source}. Note that .env overrides the shell.`
+    sources
   );
 }

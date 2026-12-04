@@ -41,7 +41,9 @@ if (hasCredentials) {
       headers: { Authorization: `Bearer ${COOLIFY_TOKEN}` },
     });
     if (response.status === 401 || response.status === 403) {
-      throw new Error(tokenRejectedMessage(response.status, credentials));
+      const body = (await response.json().catch(() => ({}))) as { message?: unknown };
+      const serverMessage = typeof body.message === 'string' ? body.message : undefined;
+      throw new Error(tokenRejectedMessage(response.status, credentials, serverMessage));
     }
   }, 15000);
 }

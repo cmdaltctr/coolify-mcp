@@ -3593,6 +3593,32 @@ describe('dev-agent MCP tool handlers', () => {
 
     expect(result.content[0]!.text).toContain('read:sensitive');
   });
+
+  it('returns a revealed shared variable whose value is really null', async () => {
+    // Coolify hides a withheld value by leaving the field out. A present
+    // `null` is a stored empty value, not a permission problem.
+    jest.spyOn(server['client'], 'listServerSharedEnvVars').mockResolvedValue([
+      {
+        id: 3,
+        key: 'EMPTY',
+        value: null,
+        is_literal: false,
+        is_multiline: false,
+        is_shown_once: false,
+      },
+    ]);
+
+    const result = await callTool('shared_env', {
+      scope: 'server',
+      action: 'get',
+      server_uuid: 'server-uuid',
+      env_id: 3,
+      reveal: true,
+    });
+
+    expect(result.content[0]!.text).not.toContain('read:sensitive');
+    expect(result.content[0]!.text).toContain('"value": null');
+  });
 });
 
 describe('getApplicationActions', () => {

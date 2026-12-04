@@ -1159,7 +1159,9 @@ export class CoolifyClient {
     projectUuid: string,
     environmentNameOrUuid: string,
   ): Promise<Environment> {
-    return this.request<Environment>(`/projects/${projectUuid}/${environmentNameOrUuid}`);
+    return this.request<Environment>(
+      `/projects/${projectUuid}/${encodeURIComponent(environmentNameOrUuid)}`,
+    );
   }
 
   /**
@@ -1218,7 +1220,7 @@ export class CoolifyClient {
     environmentNameOrUuid: string,
   ): Promise<MessageResponse> {
     return this.request<MessageResponse>(
-      `/projects/${projectUuid}/environments/${environmentNameOrUuid}`,
+      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}`,
       {
         method: 'DELETE',
       },
@@ -2145,7 +2147,7 @@ export class CoolifyClient {
     options?: { reveal?: boolean },
   ): Promise<SharedEnvironmentVariable[]> {
     const envVars = await this.request<SharedEnvironmentVariable[]>(
-      `/projects/${projectUuid}/environments/${environmentNameOrUuid}/envs`,
+      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs`,
     );
     return options?.reveal === true ? envVars : envVars.map(maskSharedEnvVar);
   }
@@ -2156,7 +2158,7 @@ export class CoolifyClient {
     data: CreateSharedEnvRequest,
   ): Promise<CreateSharedEnvResponse> {
     return this.request<CreateSharedEnvResponse>(
-      `/projects/${projectUuid}/environments/${environmentNameOrUuid}/envs`,
+      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs`,
       {
         method: 'POST',
         body: JSON.stringify(cleanRequestData(data)),
@@ -2172,7 +2174,7 @@ export class CoolifyClient {
     options?: { reveal?: boolean },
   ): Promise<SharedEnvironmentVariable> {
     const envVar = await this.request<SharedEnvironmentVariable>(
-      `/projects/${projectUuid}/environments/${environmentNameOrUuid}/envs/${envId}`,
+      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs/${envId}`,
       {
         method: 'PATCH',
         body: JSON.stringify(cleanRequestData(data)),
@@ -2187,7 +2189,7 @@ export class CoolifyClient {
     envId: number,
   ): Promise<MessageResponse> {
     return this.request<MessageResponse>(
-      `/projects/${projectUuid}/environments/${environmentNameOrUuid}/envs/${envId}`,
+      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs/${envId}`,
       { method: 'DELETE' },
     );
   }

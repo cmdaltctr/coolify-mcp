@@ -1733,6 +1733,21 @@ describe('CoolifyClient', () => {
         expect.objectContaining({ method: 'DELETE' }),
       );
     });
+
+    it('encodes environment names in get and delete routes', async () => {
+      mockFetch
+        .mockResolvedValueOnce(mockResponse({ id: 1, name: 'prod#old' }))
+        .mockResolvedValueOnce(mockResponse({ message: 'Deleted' }));
+
+      // Unencoded, `prod#old` drops to `prod` and deletes the wrong environment.
+      await client.getProjectEnvironment('project-uuid', 'prod#old');
+      await client.deleteProjectEnvironment('project-uuid', 'prod#old');
+
+      expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
+        'http://localhost:3000/api/v1/projects/project-uuid/prod%23old',
+        'http://localhost:3000/api/v1/projects/project-uuid/environments/prod%23old',
+      ]);
+    });
   });
 
   // =========================================================================
@@ -7184,6 +7199,7 @@ describe('CoolifyClient dev-agent enablement endpoints', () => {
       'http://localhost:3000/api/v1/applications/app-uuid/rollback-images',
       expect.any(Object),
     );
+    expect(mockFetch.mock.calls[0]?.[1]?.method ?? 'GET').toBe('GET');
     expect(mockFetch).toHaveBeenNthCalledWith(
       2,
       'http://localhost:3000/api/v1/applications/app-uuid/rollback',
@@ -7203,11 +7219,17 @@ describe('CoolifyClient dev-agent enablement endpoints', () => {
     expect((await client.updateTeamSharedEnvVar(7, { comment: 'shared' })).value).toBe('***');
     await client.deleteTeamSharedEnvVar(7);
 
-    expect(mockFetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET'])).toEqual([
-      ['http://localhost:3000/api/v1/team/envs', 'GET'],
-      ['http://localhost:3000/api/v1/team/envs', 'POST'],
-      ['http://localhost:3000/api/v1/team/envs/7', 'PATCH'],
-      ['http://localhost:3000/api/v1/team/envs/7', 'DELETE'],
+    expect(
+      mockFetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET', init?.body]),
+    ).toEqual([
+      ['http://localhost:3000/api/v1/team/envs', 'GET', undefined],
+      [
+        'http://localhost:3000/api/v1/team/envs',
+        'POST',
+        JSON.stringify({ key: 'API_TOKEN', value: 'secret' }),
+      ],
+      ['http://localhost:3000/api/v1/team/envs/7', 'PATCH', JSON.stringify({ comment: 'shared' })],
+      ['http://localhost:3000/api/v1/team/envs/7', 'DELETE', undefined],
     ]);
   });
 
@@ -7223,11 +7245,21 @@ describe('CoolifyClient dev-agent enablement endpoints', () => {
     await client.updateProjectSharedEnvVar('project-uuid', 7, { value: 'rotated' });
     await client.deleteProjectSharedEnvVar('project-uuid', 7);
 
-    expect(mockFetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET'])).toEqual([
-      ['http://localhost:3000/api/v1/projects/project-uuid/envs', 'GET'],
-      ['http://localhost:3000/api/v1/projects/project-uuid/envs', 'POST'],
-      ['http://localhost:3000/api/v1/projects/project-uuid/envs/7', 'PATCH'],
-      ['http://localhost:3000/api/v1/projects/project-uuid/envs/7', 'DELETE'],
+    expect(
+      mockFetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET', init?.body]),
+    ).toEqual([
+      ['http://localhost:3000/api/v1/projects/project-uuid/envs', 'GET', undefined],
+      [
+        'http://localhost:3000/api/v1/projects/project-uuid/envs',
+        'POST',
+        JSON.stringify({ key: 'API_TOKEN' }),
+      ],
+      [
+        'http://localhost:3000/api/v1/projects/project-uuid/envs/7',
+        'PATCH',
+        JSON.stringify({ value: 'rotated' }),
+      ],
+      ['http://localhost:3000/api/v1/projects/project-uuid/envs/7', 'DELETE', undefined],
     ]);
   });
 
@@ -7243,11 +7275,52 @@ describe('CoolifyClient dev-agent enablement endpoints', () => {
     await client.updateEnvironmentSharedEnvVar('project-uuid', 'preview', 7, { value: 'rotated' });
     await client.deleteEnvironmentSharedEnvVar('project-uuid', 'preview', 7);
 
-    expect(mockFetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET'])).toEqual([
-      ['http://localhost:3000/api/v1/projects/project-uuid/environments/preview/envs', 'GET'],
-      ['http://localhost:3000/api/v1/projects/project-uuid/environments/preview/envs', 'POST'],
-      ['http://localhost:3000/api/v1/projects/project-uuid/environments/preview/envs/7', 'PATCH'],
-      ['http://localhost:3000/api/v1/projects/project-uuid/environments/preview/envs/7', 'DELETE'],
+    expect(
+      mockFetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET', init?.body]),
+    ).toEqual([
+      [
+        'http://localhost:3000/api/v1/projects/project-uuid/environments/preview/envs',
+        'GET',
+        undefined,
+      ],
+      [
+        'http://localhost:3000/api/v1/projects/project-uuid/environments/preview/envs',
+        'POST',
+        JSON.stringify({ key: 'API_TOKEN' }),
+      ],
+      [
+        'http://localhost:3000/api/v1/projects/project-uuid/environments/preview/envs/7',
+        'PATCH',
+        JSON.stringify({ value: 'rotated' }),
+      ],
+      [
+        'http://localhost:3000/api/v1/projects/project-uuid/environments/preview/envs/7',
+        'DELETE',
+        undefined,
+      ],
+    ]);
+  });
+
+  it('encodes the environment name so a # or / cannot change the route', async () => {
+    mockFetch
+      .mockResolvedValueOnce(mockResponse([sharedEnv]))
+      .mockResolvedValueOnce(mockResponse({ id: 7 }, true, 201))
+      .mockResolvedValueOnce(mockResponse(sharedEnv))
+      .mockResolvedValueOnce(mockResponse({ message: 'deleted' }));
+
+    // Coolify allows # in environment names. Unencoded, `preview#1/envs/7`
+    // becomes a fragment and the DELETE lands on environment `preview` itself.
+    await client.listEnvironmentSharedEnvVars('project-uuid', 'preview#1');
+    await client.createEnvironmentSharedEnvVar('project-uuid', 'preview#1', { key: 'K' });
+    await client.updateEnvironmentSharedEnvVar('project-uuid', 'preview#1', 7, { value: 'v' });
+    await client.deleteEnvironmentSharedEnvVar('project-uuid', 'preview#1', 7);
+
+    const base = 'http://localhost:3000/api/v1/projects/project-uuid/environments/preview%231';
+    expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
+      `${base}/envs`,
+      `${base}/envs`,
+      `${base}/envs/7`,
+      `${base}/envs/7`,
     ]);
   });
 
@@ -7274,11 +7347,21 @@ describe('CoolifyClient dev-agent enablement endpoints', () => {
     ).toBe('secret');
     await client.deleteServerSharedEnvVar('server-uuid', 7);
 
-    expect(mockFetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET'])).toEqual([
-      ['http://localhost:3000/api/v1/servers/server-uuid/envs', 'GET'],
-      ['http://localhost:3000/api/v1/servers/server-uuid/envs', 'POST'],
-      ['http://localhost:3000/api/v1/servers/server-uuid/envs/7', 'PATCH'],
-      ['http://localhost:3000/api/v1/servers/server-uuid/envs/7', 'DELETE'],
+    expect(
+      mockFetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET', init?.body]),
+    ).toEqual([
+      ['http://localhost:3000/api/v1/servers/server-uuid/envs', 'GET', undefined],
+      [
+        'http://localhost:3000/api/v1/servers/server-uuid/envs',
+        'POST',
+        JSON.stringify({ key: 'API_TOKEN' }),
+      ],
+      [
+        'http://localhost:3000/api/v1/servers/server-uuid/envs/7',
+        'PATCH',
+        JSON.stringify({ value: 'rotated' }),
+      ],
+      ['http://localhost:3000/api/v1/servers/server-uuid/envs/7', 'DELETE', undefined],
     ]);
   });
 
@@ -7303,12 +7386,22 @@ describe('CoolifyClient dev-agent enablement endpoints', () => {
     await client.updateDestination('dest-uuid', { name: 'renamed' });
     await client.deleteDestination('dest-uuid');
 
-    expect(mockFetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET'])).toEqual([
-      ['http://localhost:3000/api/v1/servers/server-uuid/destinations', 'GET'],
-      ['http://localhost:3000/api/v1/destinations/dest-uuid', 'GET'],
-      ['http://localhost:3000/api/v1/servers/server-uuid/destinations', 'POST'],
-      ['http://localhost:3000/api/v1/destinations/dest-uuid', 'PATCH'],
-      ['http://localhost:3000/api/v1/destinations/dest-uuid', 'DELETE'],
+    expect(
+      mockFetch.mock.calls.map(([url, init]) => [url, init?.method ?? 'GET', init?.body]),
+    ).toEqual([
+      ['http://localhost:3000/api/v1/servers/server-uuid/destinations', 'GET', undefined],
+      ['http://localhost:3000/api/v1/destinations/dest-uuid', 'GET', undefined],
+      [
+        'http://localhost:3000/api/v1/servers/server-uuid/destinations',
+        'POST',
+        JSON.stringify({ network: 'preview-net', name: 'preview' }),
+      ],
+      [
+        'http://localhost:3000/api/v1/destinations/dest-uuid',
+        'PATCH',
+        JSON.stringify({ name: 'renamed' }),
+      ],
+      ['http://localhost:3000/api/v1/destinations/dest-uuid', 'DELETE', undefined],
     ]);
   });
 

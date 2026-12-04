@@ -68,4 +68,25 @@ describe('tokenRejectedMessage', () => {
     // The message is printed in test output, so it must never carry the token.
     expect(message).not.toContain('secret-value');
   });
+
+  it('on 403 says the token was accepted and passes on what Coolify said', () => {
+    const credentials = resolveLiveCredentials({
+      COOLIFY_BASE_URL: 'https://c.example',
+      COOLIFY_ACCESS_TOKEN: 'secret-value',
+    });
+
+    // A 403 can mean the API is off or this IP is not allowed, so blaming the
+    // token would send someone to the wrong setting.
+    const message = tokenRejectedMessage(
+      403,
+      credentials,
+      'You are not allowed to access the API.',
+    );
+
+    expect(message).toContain('HTTP 403');
+    expect(message).toContain('You are not allowed to access the API.');
+    expect(message).toContain('shell (COOLIFY_ACCESS_TOKEN)');
+    expect(message).not.toContain('wrong, revoked');
+    expect(message).not.toContain('secret-value');
+  });
 });

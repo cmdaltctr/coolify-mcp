@@ -19,10 +19,12 @@ If build fails, stop and report the error.
 
 ### 2. Run integration tests
 
+Run Jest directly: `npm run test:integration` already selects every integration suite, and adding a second pattern only widens it.
+
 Credentials come from `COOLIFY_URL` and `COOLIFY_TOKEN` (usually in `.env`), or else from the MCP server's own `COOLIFY_BASE_URL` and `COOLIFY_ACCESS_TOKEN` in the shell. `.env` wins when both are set. If Coolify rejects the token, every suite fails with one message that names the variable it came from.
 
 ```bash
-npm run test:integration -- --testPathPatterns=smoke
+NODE_OPTIONS=--experimental-vm-modules npx jest --testPathPatterns=smoke --testTimeout=60000 --coverage=false
 ```
 
 Report which tests passed and failed.
@@ -45,7 +47,7 @@ Trigger a validation error against the live API to confirm error handling works:
 
 ```bash
 node --input-type=module -e "
-import { config } from 'dotenv'; config();
+import { config } from 'dotenv'; config({ override: true, quiet: true });
 import { CoolifyClient } from './dist/lib/coolify-client.js';
 const client = new CoolifyClient({ baseUrl: process.env.COOLIFY_URL || process.env.COOLIFY_BASE_URL, accessToken: process.env.COOLIFY_TOKEN || process.env.COOLIFY_ACCESS_TOKEN });
 const servers = await client.listServers();
@@ -61,7 +63,7 @@ Just verify API connectivity:
 
 ```bash
 node --input-type=module -e "
-import { config } from 'dotenv'; config();
+import { config } from 'dotenv'; config({ override: true, quiet: true });
 import { CoolifyClient } from './dist/lib/coolify-client.js';
 const client = new CoolifyClient({ baseUrl: process.env.COOLIFY_URL || process.env.COOLIFY_BASE_URL, accessToken: process.env.COOLIFY_TOKEN || process.env.COOLIFY_ACCESS_TOKEN });
 const v = await client.getVersion(); console.log('Coolify API:', v);
