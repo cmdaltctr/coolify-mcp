@@ -1052,6 +1052,10 @@ export class CoolifyMcpServer extends McpServer {
           requireElicitation: options?.requireElicitation === true,
         }),
         requestState: { verify: (state, ctx) => requestState.verify(state, ctx) },
+        // GHSA-46jr-4wx8-v453: without a cap, one tools/call with a huge array
+        // can exhaust memory during validation. The SDK leaves it off by
+        // default. No tool needs more than a few hundred elements.
+        maxToolInputElements: 10_000,
       },
     );
     this.requestState = requestState;

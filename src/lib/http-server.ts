@@ -266,6 +266,9 @@ export function createHttpApp(config: HttpServerConfig): {
       }),
     {
       onerror: (error) => console.error('mcp handler:', error.message),
+      // GHSA-46jr-4wx8-v453: lower the SDK's 4 MiB default. The largest real
+      // request is a tools/call carrying a compose file, well under 1 MiB.
+      maxRequestBodySize: 1024 * 1024,
     },
   );
 

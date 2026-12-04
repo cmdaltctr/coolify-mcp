@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`scheduled_tasks` `run_once` runs the command once on Coolify v4.3+.** It creates the throwaway task disabled and calls Coolify's execute-now route, so the command no longer risks running more than once before cleanup. Older instances without that route fall back to the previous every-minute cron task. The result's `execution_mode` (`native` or `cron_fallback`) says which path ran. Only a routing 404 triggers the fallback: 403, 422 and 500 errors are reported, never retried another way.
 - **The tool list costs about 9,100 tokens**, up from 8,300, for the three new tools.
 
+### Security
+
+- **MCP SDK and zod raised past high-severity advisories.** `@modelcontextprotocol/server` and `@modelcontextprotocol/core` now require `^2.4.0`, `@modelcontextprotocol/client` (dev) `^2.4.0`, and `zod` `^4.6.7`. The SDK fixes matter most in HTTP mode: before 2.3.0 a shared transport could deliver one HTTP client's messages to another (GHSA-jm63-cq47-j5jp), a single request could exhaust server memory (GHSA-46jr-4wx8-v453), and bearer auth accepted tokens issued for another service (GHSA-rvq5-wwqv-78pq). The memory advisory needs two settings as well as the upgrade, and the server now sets both: `maxToolInputElements: 10_000` on the MCP server refuses a `tools/call` whose arguments hold more elements than any tool needs, and `maxRequestBodySize` on the HTTP handler drops from the SDK's 4 MiB default to 1 MiB. The zod fix stops oversized constrained collections exhausting memory during validation (GHSA-mrhx-c7xc-m3w5). The minimum versions in `package.json` are raised, not just the lockfile, so installs of the published package also skip the vulnerable versions. Transitive dev-tool advisories (`brace-expansion`, `cross-spawn`, `handlebars`, `markdown-it`) are fixed in the lockfile. `npm audit --audit-level=high` now passes, which CI requires.
+
 ## [3.5.0] - 2026-09-14
 
 ### Added
