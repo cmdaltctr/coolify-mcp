@@ -13,7 +13,7 @@ the table below misses a tool the roster has.
 
 | Category             | Tools                                                                                                                                                                                                            |
 | -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Infrastructure**   | `get_infrastructure_overview`, `get_mcp_version`, `get_version`, `system` (health, list_resources, enable/disable API)                                                                                           |
+| **Infrastructure**   | `get_infrastructure_overview`, `get_mcp_version`, `get_version`, `system` (health, list_resources, enable/disable API; enable needs Coolify v4.4 or older)                                                       |
 | **Diagnostics**      | `diagnose_app`, `diagnose_server`, `find_issues`                                                                                                                                                                 |
 | **Batch Operations** | `restart_project_apps`, `bulk_env_update`, `stop_all_apps`, `redeploy_project`                                                                                                                                   |
 | **Servers**          | `list_servers`, `get_server`, `validate_server`, `server_resources`, `server_domains`, `list_destinations`, `destinations` (get, create, delete a Docker network destination, Coolify v4.2+; rename needs v4.3+) |
