@@ -90,8 +90,8 @@ Some tools need a newer Coolify than the rest of the surface. On an older
 instance their routes do not exist, and the error names the version:
 
 - **v4.2+:** `list_destinations`, and `destinations` get, create and delete.
-- **v4.3+:** `clone`, `shared_env`, `deployment` rollback_images and
-  rollback, and `destinations` update (rename).
+- **v4.3+:** `clone`, `shared_env`, `deployment` rollback_images, `deploy`
+  rollback_to, and `destinations` update (rename).
 
 `scheduled_tasks` run_once works on every version. On v4.3+ it runs the
 command once through Coolify's execute-now route. On older versions that
