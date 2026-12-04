@@ -3555,6 +3555,53 @@ describe('dev-agent MCP tool handlers', () => {
     );
   });
 
+  // Coolify answers the clone call first and copies volumes in a queued job
+  // that writes straight into the clone's volume, so starting the clone
+  // before the copy ends runs it on half-copied data.
+  it.each([
+    ['application', 'cloneApplication', 'getApplication', 'deploy'],
+    ['database', 'cloneDatabase', 'getDatabase', 'control'],
+    ['service', 'cloneService', 'getService', 'control'],
+  ] as const)(
+    'with clone_volumes, a %s clone suggests no start and says the copy is still running',
+    async (resource, cloneMethod, getMethod, startTool) => {
+      jest.spyOn(server['client'], cloneMethod).mockResolvedValue({ uuid: 'new-uuid' });
+      jest.spyOn(server['client'], getMethod).mockResolvedValue({ uuid: 'new-uuid' } as never);
+
+      const result = await callTool('clone', {
+        resource,
+        uuid: 'source',
+        destination_uuid: 'destination-uuid',
+        clone_volumes: true,
+      });
+      const parsed = JSON.parse(result.content[0]!.text) as {
+        data: Record<string, unknown>;
+        _actions: Array<{ tool: string }>;
+      };
+
+      expect(parsed._actions.map((a) => a.tool)).not.toContain(startTool);
+      expect(parsed.data.volume_copy).toContain('still copying');
+    },
+  );
+
+  it('without clone_volumes, a database clone still suggests starting it', async () => {
+    jest.spyOn(server['client'], 'cloneDatabase').mockResolvedValue({ uuid: 'new-db' });
+    jest.spyOn(server['client'], 'getDatabase').mockResolvedValue({ uuid: 'new-db' } as never);
+
+    const result = await callTool('clone', {
+      resource: 'database',
+      uuid: 'source-db',
+      destination_uuid: 'destination-uuid',
+    });
+    const parsed = JSON.parse(result.content[0]!.text) as {
+      data: Record<string, unknown>;
+      _actions: Array<{ tool: string }>;
+    };
+
+    expect(parsed._actions.map((a) => a.tool)).toContain('control');
+    expect(parsed.data.volume_copy).toBeUndefined();
+  });
+
   it('keeps a successful clone usable when the follow-up detail lookup fails', async () => {
     jest.spyOn(server['client'], 'cloneDatabase').mockResolvedValue({ uuid: 'new-db' });
     jest.spyOn(server['client'], 'getDatabase').mockRejectedValue(new Error('temporary 503'));
@@ -3818,6 +3865,33 @@ describe('dev-agent MCP tool handlers', () => {
 
     expect(result.content[0]!.text).not.toContain('read:sensitive');
     expect(result.content[0]!.text).toContain('"value": null');
+  });
+
+  it('reports a revealed update as done when Coolify withholds the value', async () => {
+    // The write already happened, so this must not read as a failure an
+    // agent would retry.
+    const update = jest.spyOn(server['client'], 'updateTeamSharedEnvVar').mockResolvedValue({
+      id: 7,
+      key: 'API_TOKEN',
+      is_literal: false,
+      is_multiline: false,
+      is_shown_once: true,
+    });
+
+    const result = await callTool('shared_env', {
+      scope: 'team',
+      action: 'update',
+      env_id: 7,
+      value: 'new-secret',
+      reveal: true,
+    });
+    const text = result.content[0]!.text;
+
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(text).not.toMatch(/^Error/);
+    expect(text).toContain('"key": "API_TOKEN"');
+    expect(text).toContain('Update succeeded, but Coolify did not return the value');
+    expect(text).toContain('is_shown_once');
   });
 });
 

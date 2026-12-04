@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`system` `enable_api` explains itself on Coolify v4.5+.** Coolify v4.5.0 removed the API enable endpoint, so the action failed with a bare "Not found.". It now says the endpoint is gone and to turn API access on in the Coolify UI (Settings → Advanced). The action still works on v4.4 and older. The live v4.2 compatibility tests now check `/enable` only where it exists.
 - **Fleet mode: suggested actions and page links now name the instance.** A `_actions` entry or `_pagination` link from a call on `staging` had no `instance`, so following it ran on the default instance instead.
 
+- **`clone` with `clone_volumes` no longer suggests starting the clone mid-copy.** Coolify answers the clone call first, then copies volume data in a background job that writes straight into the clone's volume. The suggested `deploy` or `control` `start` could run the clone on half-copied data. With `clone_volumes`, the result now carries a `volume_copy` note instead, saying the source is stopped during the copy and when the clone is safe to start.
+- **`shared_env` `update` with `reveal` says when Coolify withholds the value.** The update succeeded but came back with no value and no reason. It now adds a note naming both causes: missing `read:sensitive` permission, or a variable locked with `is_shown_once`. It is not an error, so an agent does not repeat the write.
+- **Live tests and `/smoke-test` let `.env` win, as documented.** A shell `COOLIFY_URL` beat a `.env` `COOLIFY_BASE_URL`, because the variable name was checked before the source. Both now check `.env` first.
+
 ### Security
 
 - **A base URL with a user name or password is refused at startup.** Fetch rejects such a URL on every request, and its error quotes the URL, credentials included, so they reached the model in the tool error. `COOLIFY_BASE_URL` and each `COOLIFY_INSTANCES` url are now checked before the server starts, and the message never repeats the value.

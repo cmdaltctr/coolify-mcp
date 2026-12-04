@@ -47,9 +47,10 @@ Trigger a validation error against the live API to confirm error handling works:
 
 ```bash
 node --input-type=module -e "
-import { config } from 'dotenv'; config({ override: true, quiet: true });
+import { config } from 'dotenv'; const file = config({ quiet: true, processEnv: {} }).parsed ?? {};
+const pick = (...names) => names.map((n) => file[n]).find(Boolean) ?? names.map((n) => process.env[n]).find(Boolean);
 import { CoolifyClient } from './dist/lib/coolify-client.js';
-const client = new CoolifyClient({ baseUrl: process.env.COOLIFY_URL || process.env.COOLIFY_BASE_URL, accessToken: process.env.COOLIFY_TOKEN || process.env.COOLIFY_ACCESS_TOKEN });
+const client = new CoolifyClient({ baseUrl: pick('COOLIFY_URL', 'COOLIFY_BASE_URL'), accessToken: pick('COOLIFY_TOKEN', 'COOLIFY_ACCESS_TOKEN') });
 const servers = await client.listServers();
 try {
   await client.createService({ server_uuid: servers[0].uuid, project_uuid: 'nonexistent', environment_name: 'production', docker_compose_raw: 'services:\n  test:\n    image: nginx' });
@@ -63,9 +64,10 @@ Just verify API connectivity:
 
 ```bash
 node --input-type=module -e "
-import { config } from 'dotenv'; config({ override: true, quiet: true });
+import { config } from 'dotenv'; const file = config({ quiet: true, processEnv: {} }).parsed ?? {};
+const pick = (...names) => names.map((n) => file[n]).find(Boolean) ?? names.map((n) => process.env[n]).find(Boolean);
 import { CoolifyClient } from './dist/lib/coolify-client.js';
-const client = new CoolifyClient({ baseUrl: process.env.COOLIFY_URL || process.env.COOLIFY_BASE_URL, accessToken: process.env.COOLIFY_TOKEN || process.env.COOLIFY_ACCESS_TOKEN });
+const client = new CoolifyClient({ baseUrl: pick('COOLIFY_URL', 'COOLIFY_BASE_URL'), accessToken: pick('COOLIFY_TOKEN', 'COOLIFY_ACCESS_TOKEN') });
 const v = await client.getVersion(); console.log('Coolify API:', v);
 const servers = await client.listServers(); console.log('Servers:', servers.length);
 "

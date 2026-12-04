@@ -3105,6 +3105,18 @@ export class CoolifyMcpServer extends McpServer {
     // =========================================================================
     // Resource Clone (1 tool - consolidated for app/database/service)
     // =========================================================================
+    // What each clone_volumes job does after Coolify replies (verified against
+    // coollabsio/coolify v4.3.0: clone_application() in
+    // bootstrap/helpers/applications.php, and the Bus::chain in the database
+    // and service clone controllers). The API exposes no status for the job.
+    const CLONE_VOLUME_COPY_NOTE: Record<CloneResource, string> = {
+      application:
+        'Volume data is still copying in a background Coolify job. Coolify stopped the source application for the copy and queued a redeploy of it. Do not deploy the clone until the copy ends; check the source is running again with get_application.',
+      database:
+        'Volume data is still copying in a background Coolify job. Coolify stops the source database, copies each volume, then starts the source again. Do not start the clone until the source is running again (get_database).',
+      service:
+        'Volume data is still copying in a background Coolify job. Coolify stops the source service, copies each volume, then starts the source again. Do not start the clone until the source is running again (get_service).',
+    };
     this.defineTool(
       'clone',
       'Clone an existing application, database, or service into a Coolify destination. Volume data is not copied unless clone_volumes=true. Returns the new UUID and a compact resource projection with next actions.',
@@ -3116,7 +3128,9 @@ export class CoolifyMcpServer extends McpServer {
         clone_volumes: z
           .boolean()
           .optional()
-          .describe('Copy persistent volume data (default false; may briefly stop the source)'),
+          .describe(
+            'Copy persistent volume data (default false). Coolify stops the source and copies in a background job after this call returns; do not start the clone until the source is running again.',
+          ),
       },
       async ({ resource, uuid, destination_uuid, name, clone_volumes }) => {
         const data = { destination_uuid, name, clone_volumes };
@@ -3158,6 +3172,9 @@ export class CoolifyMcpServer extends McpServer {
                   : undefined,
               message: cloned.message,
               lookup_warning: lookupWarning,
+              volume_copy: clone_volumes
+                ? CLONE_VOLUME_COPY_NOTE[resource as CloneResource]
+                : undefined,
             };
           },
           (result): ResponseAction[] => {
@@ -3175,6 +3192,10 @@ export class CoolifyMcpServer extends McpServer {
                 hint: 'Inspect env vars',
               },
             ];
+            // Coolify copies volumes in a queued job after replying, writing
+            // straight into the clone's volume. Starting the clone before
+            // that job ends runs it on half-copied data, so suggest no start.
+            if (result.volume_copy) return actions;
             if (result.resource === 'application') {
               actions.push({
                 tool: 'deploy',
@@ -3630,25 +3651,41 @@ export class CoolifyMcpServer extends McpServer {
                 ],
               };
             }
-            return wrap(() =>
-              scope === 'team'
-                ? this.client.updateTeamSharedEnvVar(env_id!, updateData, { reveal })
-                : scope === 'project'
-                  ? this.client.updateProjectSharedEnvVar(project_uuid!, env_id!, updateData, {
-                      reveal,
-                    })
-                  : scope === 'environment'
-                    ? this.client.updateEnvironmentSharedEnvVar(
+            return wrap(async () => {
+              const updated =
+                scope === 'team'
+                  ? await this.client.updateTeamSharedEnvVar(env_id!, updateData, { reveal })
+                  : scope === 'project'
+                    ? await this.client.updateProjectSharedEnvVar(
                         project_uuid!,
-                        environment_name_or_uuid!,
                         env_id!,
                         updateData,
                         { reveal },
                       )
-                    : this.client.updateServerSharedEnvVar(server_uuid!, env_id!, updateData, {
-                        reveal,
-                      }),
-            );
+                    : scope === 'environment'
+                      ? await this.client.updateEnvironmentSharedEnvVar(
+                          project_uuid!,
+                          environment_name_or_uuid!,
+                          env_id!,
+                          updateData,
+                          { reveal },
+                        )
+                      : await this.client.updateServerSharedEnvVar(
+                          server_uuid!,
+                          env_id!,
+                          updateData,
+                          { reveal },
+                        );
+              // Same withheld-value check as list/get, but the write already
+              // happened: report it as done, never as an error to retry.
+              if (reveal === true && updated.value === undefined) {
+                return {
+                  ...updated,
+                  note: 'Update succeeded, but Coolify did not return the value. Either the token needs read:sensitive permission (and the owner/admin role on newer Coolify versions), or the variable is locked with is_shown_once.',
+                };
+              }
+              return updated;
+            });
           }
           case 'delete':
             return wrap(() =>

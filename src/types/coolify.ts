@@ -147,6 +147,8 @@ export interface ClonedResourceSummary {
   environment_name?: string;
   message?: string;
   lookup_warning?: string;
+  /** Set when clone_volumes queued a background copy into the clone's volumes. */
+  volume_copy?: string;
 }
 
 // =============================================================================
