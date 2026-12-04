@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`system` `enable_api` explains itself on Coolify v4.5+.** Coolify v4.5.0 removed the API enable endpoint, so the action failed with a bare "Not found.". It now says the endpoint is gone and to turn API access on in the Coolify UI (Settings → Advanced). The action still works on v4.4 and older. The live v4.2 compatibility tests now check `/enable` only where it exists.
 - **Environment names are now URL-encoded in request paths.** Coolify allows `#`, `/`, `&` and spaces in environment names. Before, a name such as `prod#old` was cut at the `#`, so `environments` `delete` on `prod#old` could delete the environment `prod`. The same applies to `get` and to every `shared_env` environment route.
 - **Fleet mode: suggested actions and page links now name the instance.** A `_actions` entry or `_pagination` link from a call on `staging` had no `instance`, so following it ran on the default instance instead.
 
