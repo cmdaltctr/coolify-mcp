@@ -111,7 +111,7 @@ it('should call client method', async () => {
 After fixing bugs, always verify fixes work against the real Coolify instance — not just unit tests.
 
 - **`/smoke-test`** — Slash command that builds the project and runs integration smoke tests against the live server. Use this after any bug fix to confirm the fix works end-to-end.
-- **`npm run test:integration`** — Runs all integration tests (requires `.env` with `COOLIFY_URL` and `COOLIFY_TOKEN`).
+- **`npm run test:integration`** — Runs all integration tests. Credentials come from `COOLIFY_URL` and `COOLIFY_TOKEN` (usually `.env`), or else from the MCP server's own `COOLIFY_BASE_URL` and `COOLIFY_ACCESS_TOKEN`; `.env` wins when both are set. A rejected token fails each suite with one message naming the variable it came from (`src/__tests__/integration/credentials.ts`). Run one suite at a time against a real instance: all at once trips Coolify's rate limit (HTTP 429).
 - Integration test files live in `src/__tests__/integration/` and are excluded from `npm test` (CI). Add new smoke tests there when fixing bugs that involve API interaction.
 
 ### Coolify API Gotchas

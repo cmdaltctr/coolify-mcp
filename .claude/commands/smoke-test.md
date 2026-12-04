@@ -19,8 +19,10 @@ If build fails, stop and report the error.
 
 ### 2. Run integration tests
 
+Credentials come from `COOLIFY_URL` and `COOLIFY_TOKEN` (usually in `.env`), or else from the MCP server's own `COOLIFY_BASE_URL` and `COOLIFY_ACCESS_TOKEN` in the shell. `.env` wins when both are set. If Coolify rejects the token, every suite fails with one message that names the variable it came from.
+
 ```bash
-npm run test:integration -- --testPathPattern=smoke
+npm run test:integration -- --testPathPatterns=smoke
 ```
 
 Report which tests passed and failed.
@@ -45,7 +47,7 @@ Trigger a validation error against the live API to confirm error handling works:
 node --input-type=module -e "
 import { config } from 'dotenv'; config();
 import { CoolifyClient } from './dist/lib/coolify-client.js';
-const client = new CoolifyClient({ baseUrl: process.env.COOLIFY_URL, accessToken: process.env.COOLIFY_TOKEN });
+const client = new CoolifyClient({ baseUrl: process.env.COOLIFY_URL || process.env.COOLIFY_BASE_URL, accessToken: process.env.COOLIFY_TOKEN || process.env.COOLIFY_ACCESS_TOKEN });
 const servers = await client.listServers();
 try {
   await client.createService({ server_uuid: servers[0].uuid, project_uuid: 'nonexistent', environment_name: 'production', docker_compose_raw: 'services:\n  test:\n    image: nginx' });
@@ -61,7 +63,7 @@ Just verify API connectivity:
 node --input-type=module -e "
 import { config } from 'dotenv'; config();
 import { CoolifyClient } from './dist/lib/coolify-client.js';
-const client = new CoolifyClient({ baseUrl: process.env.COOLIFY_URL, accessToken: process.env.COOLIFY_TOKEN });
+const client = new CoolifyClient({ baseUrl: process.env.COOLIFY_URL || process.env.COOLIFY_BASE_URL, accessToken: process.env.COOLIFY_TOKEN || process.env.COOLIFY_ACCESS_TOKEN });
 const v = await client.getVersion(); console.log('Coolify API:', v);
 const servers = await client.listServers(); console.log('Servers:', servers.length);
 "
