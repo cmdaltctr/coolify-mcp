@@ -20,6 +20,8 @@ import type {
 import { z } from 'zod';
 import {
   CoolifyClient,
+  CoolifyApiError,
+  isRoutingCatchAll,
   isRunningStatus,
   type ServerSummary,
   type ProjectSummary,
@@ -30,6 +32,8 @@ import {
 } from './coolify-client.js';
 import type {
   Application,
+  Database,
+  Service,
   CoolifyConfig,
   GitHubApp,
   BuildPack,
@@ -41,8 +45,12 @@ import type {
   DeployTriggerResponse,
   UpdateServiceApplicationRequest,
   UpdateServiceRequest,
-  Database,
   VolumeBackupScheduleRequest,
+  CloneResource,
+  ClonedResourceSummary,
+  SharedEnvironmentVariable,
+  CreateSharedEnvRequest,
+  UpdateSharedEnvRequest,
 } from '../types/coolify.js';
 import { DocsSearchEngine } from './docs-search.js';
 import {
@@ -588,9 +596,13 @@ export const TOOL_ANNOTATIONS = {
   application: DESTRUCTIVE,
   database: DESTRUCTIVE,
   service: DESTRUCTIVE,
+  // Additive, but `clone_volumes: true` can briefly stop the source resource.
+  clone: DESTRUCTIVE,
   projects: DESTRUCTIVE,
   environments: DESTRUCTIVE,
   env_vars: DESTRUCTIVE,
+  shared_env: DESTRUCTIVE,
+  destinations: DESTRUCTIVE,
   private_keys: DESTRUCTIVE,
   github_apps: DESTRUCTIVE,
   cloud_tokens: DESTRUCTIVE,
@@ -648,12 +660,14 @@ const TOOL_TITLES: Record<ToolName, string> = {
   application: 'Manage application',
   application_logs: 'Application logs',
   bulk_env_update: 'Bulk update env var',
+  clone: 'Clone resource',
   cloud_tokens: 'Cloud provider tokens',
   control: 'Start, stop or restart',
   database: 'Manage database',
   database_backups: 'Database backups',
   deploy: 'Deploy',
   deployment: 'Manage deployment',
+  destinations: 'Manage destinations',
   diagnose_app: 'Diagnose application',
   diagnose_server: 'Diagnose server',
   env_vars: 'Environment variables',
@@ -685,6 +699,7 @@ const TOOL_TITLES: Record<ToolName, string> = {
   server_domains: 'Server domains',
   server_resources: 'Server resources',
   service: 'Manage service',
+  shared_env: 'Shared env vars',
   stop_all_apps: 'Emergency stop all apps',
   storages: 'Manage storages',
   system: 'System and API access',
@@ -920,13 +935,39 @@ export class CoolifyMcpServer extends McpServer {
     return buildActionEnvelope(
       fn,
       getActions && ((result: T) => this.availableActions(getActions(result))),
-      getPaginationFn,
+      getPaginationFn &&
+        ((result: T): ResponsePagination | undefined =>
+          this.paginationForInstance(getPaginationFn(result))),
     );
   }
 
-  /** Drop suggested actions naming a tool this server did not register. */
+  /**
+   * Drop suggested actions naming a tool this server did not register. In
+   * fleet mode, also name the instance: an action without it runs on the
+   * default instance, not the one the result came from.
+   */
   private availableActions(actions: ResponseAction[]): ResponseAction[] {
-    return actions.filter((action) => this.registeredTools.has(action.tool as ToolName));
+    return actions
+      .filter((action) => this.registeredTools.has(action.tool as ToolName))
+      .map((action) => ({ ...action, args: this.withInstance(action.args) }));
+  }
+
+  private paginationForInstance(
+    pagination: ResponsePagination | undefined,
+  ): ResponsePagination | undefined {
+    if (!pagination || !this.registry.isFleet) return pagination;
+    return {
+      ...(pagination.next && {
+        next: { ...pagination.next, args: this.withInstance(pagination.next.args) },
+      }),
+      ...(pagination.prev && {
+        prev: { ...pagination.prev, args: this.withInstance(pagination.prev.args) },
+      }),
+    };
+  }
+
+  private withInstance<A extends Record<string, string | number | boolean>>(args: A): A {
+    return this.registry.isFleet ? { ...args, instance: this.currentInstance.name } : args;
   }
 
   /**
@@ -1671,6 +1712,61 @@ export class CoolifyMcpServer extends McpServer {
       'Validate server connection',
       { uuid: z.string() },
       async ({ uuid }) => wrap(() => this.client.validateServer(uuid)),
+    );
+
+    // =========================================================================
+    // Docker Destinations (writes). Listing stays in the read-only
+    // `list_destinations` above, so read-only mode (#303) keeps it.
+    // =========================================================================
+    this.defineTool(
+      'destinations',
+      'Manage Docker network destinations (Coolify v4.2+): get/create/update/delete. To list them use `list_destinations`. create needs server_uuid and network; update can only rename (Coolify does not allow changing the network). Coolify refuses to delete a destination that still has resources on it (409).',
+      {
+        action: z.enum(['get', 'create', 'update', 'delete']),
+        uuid: z.string().optional(),
+        server_uuid: z.string().optional(),
+        name: z.string().max(255).optional(),
+        network: z
+          .string()
+          .max(255)
+          .regex(
+            /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/,
+            'network must start with an alphanumeric character and contain only letters, numbers, dot, underscore, or hyphen',
+          )
+          .optional(),
+        type: z.enum(['standalone', 'swarm']).optional(),
+      },
+      async ({ action, uuid, server_uuid, name, network, type }) => {
+        switch (action) {
+          case 'get':
+            if (!uuid)
+              return { content: [{ type: 'text' as const, text: 'Error: uuid required' }] };
+            return wrap(() => this.client.getDestination(uuid));
+          case 'create':
+            if (!server_uuid || !network) {
+              return {
+                content: [{ type: 'text' as const, text: 'Error: server_uuid, network required' }],
+              };
+            }
+            return this.wrapWithActions(
+              () => this.client.createDestination(server_uuid, { name, network, type }),
+              (result): ResponseAction[] => [
+                { tool: 'destinations', args: { action: 'get', uuid: result.uuid }, hint: 'View' },
+              ],
+            );
+          case 'update':
+            if (!uuid || !name) {
+              return {
+                content: [{ type: 'text' as const, text: 'Error: uuid, name required' }],
+              };
+            }
+            return wrap(() => this.client.updateDestination(uuid, { name }));
+          case 'delete':
+            if (!uuid)
+              return { content: [{ type: 'text' as const, text: 'Error: uuid required' }] };
+            return wrap(() => this.client.deleteDestination(uuid));
+        }
+      },
     );
 
     // =========================================================================
@@ -2808,6 +2904,98 @@ export class CoolifyMcpServer extends McpServer {
     );
 
     // =========================================================================
+    // Resource Clone (1 tool - consolidated for app/database/service)
+    // =========================================================================
+    this.defineTool(
+      'clone',
+      'Clone an existing application, database, or service into a Coolify destination. Volume data is not copied unless clone_volumes=true. Returns the new UUID and a compact resource projection with next actions.',
+      {
+        resource: z.enum(['application', 'database', 'service']),
+        uuid: z.string().describe('UUID of the source resource'),
+        destination_uuid: z.string().describe('Destination UUID for the clone'),
+        name: z.string().optional().describe('Optional name for the cloned resource'),
+        clone_volumes: z
+          .boolean()
+          .optional()
+          .describe('Copy persistent volume data (default false; may briefly stop the source)'),
+      },
+      async ({ resource, uuid, destination_uuid, name, clone_volumes }) => {
+        const data = { destination_uuid, name, clone_volumes };
+        return this.wrapWithActions(
+          async (): Promise<ClonedResourceSummary> => {
+            const cloned =
+              resource === 'application'
+                ? await this.client.cloneApplication(uuid, data)
+                : resource === 'database'
+                  ? await this.client.cloneDatabase(uuid, data)
+                  : await this.client.cloneService(uuid, data);
+
+            let created: Application | Database | Service | undefined;
+            let lookupWarning: string | undefined;
+            try {
+              created =
+                resource === 'application'
+                  ? await this.client.getApplication(cloned.uuid)
+                  : resource === 'database'
+                    ? await this.client.getDatabase(cloned.uuid)
+                    : await this.client.getService(cloned.uuid);
+            } catch (error) {
+              lookupWarning =
+                'Clone succeeded, but its detail lookup failed: ' +
+                (error instanceof Error ? error.message : String(error));
+            }
+
+            return {
+              uuid: cloned.uuid,
+              name: created?.name ?? name ?? cloned.uuid,
+              resource: resource as CloneResource,
+              destination_uuid,
+              project_uuid: created?.project_uuid,
+              environment_id: created?.environment_id,
+              environment_uuid: created?.environment_uuid,
+              environment_name:
+                'environment_name' in (created ?? {})
+                  ? (created as Database | Service).environment_name
+                  : undefined,
+              message: cloned.message,
+              lookup_warning: lookupWarning,
+            };
+          },
+          (result): ResponseAction[] => {
+            const getTool =
+              result.resource === 'application'
+                ? 'get_application'
+                : result.resource === 'database'
+                  ? 'get_database'
+                  : 'get_service';
+            const actions: ResponseAction[] = [
+              { tool: getTool, args: { uuid: result.uuid }, hint: 'View clone' },
+              {
+                tool: 'env_vars',
+                args: { resource: result.resource, action: 'list', uuid: result.uuid },
+                hint: 'Inspect env vars',
+              },
+            ];
+            if (result.resource === 'application') {
+              actions.push({
+                tool: 'deploy',
+                args: { tag_or_uuid: result.uuid },
+                hint: 'Deploy clone',
+              });
+            } else {
+              actions.push({
+                tool: 'control',
+                args: { resource: result.resource, action: 'start', uuid: result.uuid },
+                hint: 'Start clone',
+              });
+            }
+            return actions;
+          },
+        );
+      },
+    );
+
+    // =========================================================================
     // Resource Control (1 tool - start/stop/restart for all types)
     // =========================================================================
     this.defineTool(
@@ -3084,6 +3272,203 @@ export class CoolifyMcpServer extends McpServer {
     );
 
     // =========================================================================
+    // Shared Environment Variables (1 tool - team/project/environment/server)
+    // =========================================================================
+    this.defineTool(
+      'shared_env',
+      "Manage inherited (shared) Coolify env vars at team, project, environment, or server scope: list/get/create/update/delete. Separate from resource-specific env_vars. Values are masked as '***' by default. reveal=true returns plaintext for one variable only: on list it requires an exact key, or use get with env_id. get looks the env_id up in the scope's list (Coolify has no single-item read route).",
+      {
+        scope: z.enum(['team', 'project', 'environment', 'server']),
+        action: z.enum(['list', 'get', 'create', 'update', 'delete']),
+        env_id: z.number().int().positive().optional(),
+        project_uuid: z.string().optional(),
+        environment_name_or_uuid: z.string().optional(),
+        server_uuid: z.string().optional(),
+        key: z.string().optional(),
+        value: z.string().nullable().optional(),
+        is_literal: z.boolean().optional(),
+        is_multiline: z.boolean().optional(),
+        is_shown_once: z.boolean().optional(),
+        comment: z.string().max(256).nullable().optional(),
+        reveal: z.boolean().optional(),
+      },
+      async (args) => {
+        const {
+          scope,
+          action,
+          env_id,
+          project_uuid,
+          environment_name_or_uuid,
+          server_uuid,
+          reveal,
+        } = args;
+
+        if ((scope === 'project' || scope === 'environment') && !project_uuid) {
+          return {
+            content: [{ type: 'text' as const, text: 'Error: project_uuid required for scope' }],
+          };
+        }
+        if (scope === 'environment' && !environment_name_or_uuid) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'Error: environment_name_or_uuid required for environment scope',
+              },
+            ],
+          };
+        }
+        if (scope === 'server' && !server_uuid) {
+          return {
+            content: [{ type: 'text' as const, text: 'Error: server_uuid required for scope' }],
+          };
+        }
+        if ((action === 'get' || action === 'update' || action === 'delete') && !env_id) {
+          return { content: [{ type: 'text' as const, text: 'Error: env_id required' }] };
+        }
+        // Same rule as env_vars: a reveal must name one variable, so asking for
+        // one value never dumps every secret in the scope.
+        if (action === 'list' && reveal === true && !args.key?.trim()) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'Error: reveal=true requires an exact key (or use get with env_id); refusing to return every shared variable',
+              },
+            ],
+          };
+        }
+        // v4.2+ strips values from tokens without sensitive-read scope. Say so,
+        // instead of handing back an empty value that reads like "unset".
+        const assertRevealed = (variables: SharedEnvironmentVariable[]): void => {
+          if (
+            reveal === true &&
+            variables.length > 0 &&
+            // Coolify withholds a value by leaving the field out; a present
+            // null is a stored empty value and is returned as is.
+            variables.every((v) => v.value === undefined)
+          ) {
+            throw new Error(
+              'Coolify did not return the requested shared variable value. Either the token needs read:sensitive permission (and the owner/admin role on newer Coolify versions), or the variable is locked with is_shown_once.',
+            );
+          }
+        };
+
+        const list = async (): Promise<SharedEnvironmentVariable[]> => {
+          const variables =
+            scope === 'team'
+              ? await this.client.listTeamSharedEnvVars({ reveal })
+              : scope === 'project'
+                ? await this.client.listProjectSharedEnvVars(project_uuid!, { reveal })
+                : scope === 'environment'
+                  ? await this.client.listEnvironmentSharedEnvVars(
+                      project_uuid!,
+                      environment_name_or_uuid!,
+                      { reveal },
+                    )
+                  : await this.client.listServerSharedEnvVars(server_uuid!, { reveal });
+          return args.key ? variables.filter((variable) => variable.key === args.key) : variables;
+        };
+
+        const createData: CreateSharedEnvRequest = {
+          key: args.key ?? '',
+          value: args.value,
+          is_literal: args.is_literal,
+          is_multiline: args.is_multiline,
+          is_shown_once: args.is_shown_once,
+          comment: args.comment,
+        };
+        const updateData: UpdateSharedEnvRequest = {
+          key: args.key,
+          value: args.value,
+          is_literal: args.is_literal,
+          is_multiline: args.is_multiline,
+          is_shown_once: args.is_shown_once,
+          comment: args.comment,
+        };
+
+        switch (action) {
+          case 'list':
+            return wrap(async () => {
+              const variables = await list();
+              assertRevealed(variables);
+              return variables;
+            });
+          case 'get':
+            return wrap(async () => {
+              const variable = (await list()).find((candidate) => candidate.id === env_id);
+              if (!variable) {
+                throw new Error(
+                  `Shared environment variable ${env_id} not found in ${scope} scope`,
+                );
+              }
+              assertRevealed([variable]);
+              return variable;
+            });
+          case 'create':
+            if (!args.key) {
+              return { content: [{ type: 'text' as const, text: 'Error: key required' }] };
+            }
+            return wrap(() =>
+              scope === 'team'
+                ? this.client.createTeamSharedEnvVar(createData)
+                : scope === 'project'
+                  ? this.client.createProjectSharedEnvVar(project_uuid!, createData)
+                  : scope === 'environment'
+                    ? this.client.createEnvironmentSharedEnvVar(
+                        project_uuid!,
+                        environment_name_or_uuid!,
+                        createData,
+                      )
+                    : this.client.createServerSharedEnvVar(server_uuid!, createData),
+            );
+          case 'update': {
+            if (!Object.values(updateData).some((value) => value !== undefined)) {
+              return {
+                content: [
+                  { type: 'text' as const, text: 'Error: at least one update field required' },
+                ],
+              };
+            }
+            return wrap(() =>
+              scope === 'team'
+                ? this.client.updateTeamSharedEnvVar(env_id!, updateData, { reveal })
+                : scope === 'project'
+                  ? this.client.updateProjectSharedEnvVar(project_uuid!, env_id!, updateData, {
+                      reveal,
+                    })
+                  : scope === 'environment'
+                    ? this.client.updateEnvironmentSharedEnvVar(
+                        project_uuid!,
+                        environment_name_or_uuid!,
+                        env_id!,
+                        updateData,
+                        { reveal },
+                      )
+                    : this.client.updateServerSharedEnvVar(server_uuid!, env_id!, updateData, {
+                        reveal,
+                      }),
+            );
+          }
+          case 'delete':
+            return wrap(() =>
+              scope === 'team'
+                ? this.client.deleteTeamSharedEnvVar(env_id!)
+                : scope === 'project'
+                  ? this.client.deleteProjectSharedEnvVar(project_uuid!, env_id!)
+                  : scope === 'environment'
+                    ? this.client.deleteEnvironmentSharedEnvVar(
+                        project_uuid!,
+                        environment_name_or_uuid!,
+                        env_id!,
+                      )
+                    : this.client.deleteServerSharedEnvVar(server_uuid!, env_id!),
+            );
+        }
+      },
+    );
+
+    // =========================================================================
     // Deployments (3 tools)
     // =========================================================================
     this.defineTool(
@@ -3142,17 +3527,21 @@ export class CoolifyMcpServer extends McpServer {
 
     this.defineTool(
       'deployment',
-      'Manage deployment: get/cancel/list_for_app. Logs excluded by default on all actions — for get use `lines` (paginated tail), for list_for_app use `include_logs: true` to include raw build-log blobs.',
+      'Manage deployment: get/cancel/list_for_app/rollback_images/rollback. For rollback actions uuid is the application UUID; rollback requires a commit/tag returned by rollback_images. Logs are excluded by default — for get use lines (paginated tail), for list_for_app use include_logs=true.',
       {
-        action: z.enum(['get', 'cancel', 'list_for_app']),
+        action: z.enum(['get', 'cancel', 'list_for_app', 'rollback_images', 'rollback']),
         uuid: z.string(),
+        commit: z
+          .string()
+          .optional()
+          .describe('rollback only: image commit/tag from rollback_images'),
         lines: z.number().optional(), // Include logs truncated to last N entries (omit for no logs)
         page: z.number().int().positive().optional(), // Log page for get; deployment page for list_for_app
         per_page: z.number().int().positive().optional(), // list_for_app page size (default 10)
         max_chars: z.number().optional(), // Limit log output to last N chars (default: 50000)
         include_logs: z.boolean().optional(), // list_for_app only: include raw build logs (default false; upstream returns ~30KB per deployment)
       },
-      async ({ action, uuid, lines, page, per_page, max_chars, include_logs }) => {
+      async ({ action, uuid, commit, lines, page, per_page, max_chars, include_logs }) => {
         switch (action) {
           case 'get':
             // If lines param specified, include logs and truncate
@@ -3231,6 +3620,16 @@ export class CoolifyMcpServer extends McpServer {
                 ),
               };
             });
+          case 'rollback_images':
+            return wrap(() => this.client.listApplicationRollbackImages(uuid));
+          case 'rollback':
+            if (!commit) {
+              return { content: [{ type: 'text' as const, text: 'Error: commit required' }] };
+            }
+            return this.wrapWithActions(
+              () => this.client.rollbackApplication(uuid, { commit }),
+              (result) => getDeploymentActions(result.deployment_uuid, 'queued', uuid),
+            );
         }
       },
     );
@@ -3878,10 +4277,10 @@ export class CoolifyMcpServer extends McpServer {
       'scheduled_tasks',
       'Manage scheduled tasks for app or service: list/create/update/delete/list_executions/run_once. ' +
         "list_executions: the command's stdout comes back in the execution's message field. " +
-        'run_once: composite that creates a throwaway "* * * * *" task, polls list_executions every ~5s ' +
-        'for the first terminal execution (or until wait_seconds elapses, default 90), deletes the task, ' +
-        'and returns status+message. WARNING: the underlying cron may fire more than once before cleanup ' +
-        'completes — make the command idempotent (e.g. `where not exists`) or tolerate re-execution. ' +
+        'run_once: composite that creates a disabled throwaway task, asks current Coolify to execute it immediately, ' +
+        'polls list_executions every ~5s for a terminal result, then deletes the task. Older Coolify versions ' +
+        'without the execute route fall back to enabling the existing "* * * * *" cron flow; in fallback mode ' +
+        'the command may fire more than once before cleanup, so make it idempotent or tolerate re-execution. ' +
         'Coolify stores `command` in a varchar(255) column and rejects longer commands with a bodyless ' +
         'HTTP 500 — keep commands to 255 chars or fewer (#234).',
       {
@@ -4412,10 +4811,11 @@ export class CoolifyMcpServer extends McpServer {
   }
 
   /**
-   * Composite one-off command execution (#233 / #208): there is no upstream
-   * "run now" endpoint for scheduled tasks, so this creates a throwaway
-   * `* * * * *` task, polls list_executions until the first execution reaches a
-   * terminal status (or the poll budget runs out), and returns its status+message.
+   * Composite one-off command execution (#233 / #208). Current Coolify exposes
+   * a native scheduled-task execute endpoint, so a disabled throwaway task can
+   * be dispatched immediately without waiting for cron. A routing-catch-all 404
+   * identifies older Coolify versions; only then do we enable the same task and
+   * retain the previous `* * * * *` cron fallback.
    *
    * The task is deleted in a finally-equivalent (try/finally-style) block so cleanup
    * always runs — on success, on timeout, and on a polling error. If cleanup itself
@@ -4445,7 +4845,7 @@ export class CoolifyMcpServer extends McpServer {
             frequency: '* * * * *',
             container,
             timeout,
-            enabled: true,
+            enabled: false,
           })
         : await this.client.createServiceScheduledTask(uuid, {
             name,
@@ -4453,7 +4853,7 @@ export class CoolifyMcpServer extends McpServer {
             frequency: '* * * * *',
             container,
             timeout,
-            enabled: true,
+            enabled: false,
           });
       taskUuid = task.uuid;
     } catch (error) {
@@ -4467,23 +4867,53 @@ export class CoolifyMcpServer extends McpServer {
       };
     }
 
+    let executionMode: 'native' | 'cron_fallback' = 'native';
+    let executionSetupErrorMessage: string | undefined;
+    try {
+      if (isApp) {
+        await this.client.executeApplicationScheduledTask(uuid, taskUuid);
+      } else {
+        await this.client.executeServiceScheduledTask(uuid, taskUuid);
+      }
+    } catch (error) {
+      if (error instanceof CoolifyApiError && isRoutingCatchAll(error)) {
+        executionMode = 'cron_fallback';
+        try {
+          if (isApp) {
+            await this.client.updateApplicationScheduledTask(uuid, taskUuid, { enabled: true });
+          } else {
+            await this.client.updateServiceScheduledTask(uuid, taskUuid, { enabled: true });
+          }
+        } catch (fallbackError) {
+          executionSetupErrorMessage =
+            'native execute is unavailable and enabling the cron fallback failed: ' +
+            (fallbackError instanceof Error ? fallbackError.message : String(fallbackError));
+        }
+      } else {
+        executionSetupErrorMessage =
+          'native execute failed: ' + (error instanceof Error ? error.message : String(error));
+      }
+    }
+
     let execution: ScheduledTaskExecution | undefined;
     let pollErrorMessage: string | undefined;
 
-    try {
-      for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const executions = isApp
-          ? await this.client.listApplicationScheduledTaskExecutions(uuid, taskUuid)
-          : await this.client.listServiceScheduledTaskExecutions(uuid, taskUuid);
-        const first = executions[0];
-        if (first && first.status !== 'running') {
-          execution = first;
-          break;
+    if (!executionSetupErrorMessage) {
+      try {
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          const executions = isApp
+            ? await this.client.listApplicationScheduledTaskExecutions(uuid, taskUuid)
+            : await this.client.listServiceScheduledTaskExecutions(uuid, taskUuid);
+          const first = executions[0];
+          if (first && first.status !== 'running') {
+            execution = first;
+            break;
+          }
+          if (attempt < maxAttempts - 1) await this.sleep(pollIntervalMs);
         }
-        if (attempt < maxAttempts - 1) await this.sleep(pollIntervalMs);
+      } catch (error) {
+        pollErrorMessage = error instanceof Error ? error.message : String(error);
       }
-    } catch (error) {
-      pollErrorMessage = error instanceof Error ? error.message : String(error);
     }
 
     // Cleanup always runs, regardless of how the poll loop above ended.
@@ -4498,10 +4928,26 @@ export class CoolifyMcpServer extends McpServer {
       deleteErrorMessage = error instanceof Error ? error.message : String(error);
     }
 
+    // Only the cron fallback enables the task; in native mode a leftover task
+    // is disabled and never fires on its own.
     const cleanupNote = deleteErrorMessage
-      ? `WARNING: failed to delete one-off task ${taskUuid} — it will keep firing every minute ` +
-        `until it is removed manually. Delete error: ${deleteErrorMessage}`
+      ? executionMode === 'cron_fallback'
+        ? `WARNING: failed to delete one-off task ${taskUuid} — it will keep firing every minute ` +
+          `until it is removed manually. Delete error: ${deleteErrorMessage}`
+        : `WARNING: failed to delete one-off task ${taskUuid}. It is disabled and will not run ` +
+          `on its own, but remove it manually. Delete error: ${deleteErrorMessage}`
       : `One-off task ${taskUuid} deleted.`;
+
+    if (executionSetupErrorMessage) {
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: `Error starting one-off task ${taskUuid}: ${executionSetupErrorMessage}. ${cleanupNote}`,
+          },
+        ],
+      };
+    }
 
     if (pollErrorMessage) {
       return {
@@ -4534,6 +4980,7 @@ export class CoolifyMcpServer extends McpServer {
           text: JSON.stringify(
             {
               status: execution.status,
+              execution_mode: executionMode,
               // Raw command stdout from inside the container (FINDINGS #4).
               message:
                 typeof execution.message === 'string'

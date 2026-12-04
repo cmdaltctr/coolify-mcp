@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-MCP (Model Context Protocol) server for Coolify that provides 45 token-optimized tools for AI assistants to manage infrastructure through natural language. Tools cover servers, projects, environments, applications, databases, services, deployments, private keys, teams, cloud tokens, documentation search, smart diagnostics, and batch operations. v2.0.0 reduced token usage by ~81% (from ~43,000 to ~8,300 tokens) by consolidating related operations into single tools with action parameters.
+MCP (Model Context Protocol) server for Coolify that provides 48 token-optimized tools for AI assistants to manage infrastructure through natural language. Tools cover servers, projects, environments, applications, databases, services, deployments, private keys, teams, cloud tokens, documentation search, smart diagnostics, and batch operations. v2.0.0 reduced token usage by ~79% (from ~43,000 to ~9,100 tokens, measured with 48 tools) by consolidating related operations into single tools with action parameters.
 
 ## Commands
 
@@ -111,7 +111,7 @@ it('should call client method', async () => {
 After fixing bugs, always verify fixes work against the real Coolify instance — not just unit tests.
 
 - **`/smoke-test`** — Slash command that builds the project and runs integration smoke tests against the live server. Use this after any bug fix to confirm the fix works end-to-end.
-- **`npm run test:integration`** — Runs all integration tests (requires `.env` with `COOLIFY_URL` and `COOLIFY_TOKEN`).
+- **`npm run test:integration`** — Runs all integration tests. Credentials come from `COOLIFY_URL` and `COOLIFY_TOKEN` (usually `.env`), or else from the MCP server's own `COOLIFY_BASE_URL` and `COOLIFY_ACCESS_TOKEN`; `.env` wins when both are set. A rejected token fails each suite with one message naming the variable it came from (`src/__tests__/integration/credentials.ts`). Run one suite at a time against a real instance: all at once trips Coolify's rate limit (HTTP 429).
 - Integration test files live in `src/__tests__/integration/` and are excluded from `npm test` (CI). Add new smoke tests there when fixing bugs that involve API interaction.
 
 ### Coolify API Gotchas
@@ -183,7 +183,7 @@ When making changes to the codebase, ensure documentation is updated:
    - New tools or actions added (add to the category table in `docs/tools.md`)
    - New example prompts needed (README)
 
-3. **This file (CLAUDE.md)** - Update tool count if changed (currently 45 tools); `package.json`, `manifest.json`, `server.json` and README carry the same count. `npm run check:tool-count` (CI-gated) compares every claim against the evals roster snapshot and checks the `docs/tools.md` table names every tool; `npm run check:tool-count:fix` rewrites the counts.
+3. **This file (CLAUDE.md)** - Update tool count if changed (currently 48 tools); `package.json`, `manifest.json`, `server.json` and README carry the same count. `npm run check:tool-count` (CI-gated) compares every claim against the evals roster snapshot and checks the `docs/tools.md` table names every tool; `npm run check:tool-count:fix` rewrites the counts.
 
 4. **docs/** is the reference; README is the front door. Detail belongs in `docs/tools.md` (surface, compatibility, gotchas), `docs/http-mode.md` (remote), `docs/fleet.md`, `docs/doctor.md`, `docs/security.md`. Keep README to one paragraph per topic plus a link. The site (`site/`) links out to these files and generates `llms.txt` from them at build.
 

@@ -1,0 +1,83 @@
+{
+  "name": "shared_env",
+  "title": "Shared env vars",
+  "description": "Manage inherited (shared) Coolify env vars at team, project, environment, or server scope: list/get/create/update/delete. Separate from resource-specific env_vars. Values are masked as '***' by default. reveal=true returns plaintext for one variable only: on list it requires an exact key, or use get with env_id. get looks the env_id up in the scope's list (Coolify has no single-item read route).",
+  "annotations": {
+    "destructiveHint": true
+  },
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "scope": {
+        "type": "string",
+        "enum": [
+          "team",
+          "project",
+          "environment",
+          "server"
+        ]
+      },
+      "action": {
+        "type": "string",
+        "enum": [
+          "list",
+          "get",
+          "create",
+          "update",
+          "delete"
+        ]
+      },
+      "env_id": {
+        "type": "integer",
+        "exclusiveMinimum": 0,
+        "maximum": 9007199254740991
+      },
+      "project_uuid": {
+        "type": "string"
+      },
+      "environment_name_or_uuid": {
+        "type": "string"
+      },
+      "server_uuid": {
+        "type": "string"
+      },
+      "key": {
+        "type": "string"
+      },
+      "value": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "is_literal": {
+        "type": "boolean"
+      },
+      "is_multiline": {
+        "type": "boolean"
+      },
+      "is_shown_once": {
+        "type": "boolean"
+      },
+      "comment": {
+        "anyOf": [
+          {
+            "type": "string",
+            "maxLength": 256
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
+      "reveal": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "scope",
+      "action"
+    ],
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
+  }
+}

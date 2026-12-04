@@ -1,0 +1,48 @@
+{
+  "name": "destinations",
+  "title": "Manage destinations",
+  "description": "Manage Docker network destinations (Coolify v4.2+): get/create/update/delete. To list them use `list_destinations`. create needs server_uuid and network; update can only rename (Coolify does not allow changing the network). Coolify refuses to delete a destination that still has resources on it (409).",
+  "annotations": {
+    "destructiveHint": true
+  },
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "action": {
+        "type": "string",
+        "enum": [
+          "get",
+          "create",
+          "update",
+          "delete"
+        ]
+      },
+      "uuid": {
+        "type": "string"
+      },
+      "server_uuid": {
+        "type": "string"
+      },
+      "name": {
+        "type": "string",
+        "maxLength": 255
+      },
+      "network": {
+        "type": "string",
+        "maxLength": 255,
+        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*$"
+      },
+      "type": {
+        "type": "string",
+        "enum": [
+          "standalone",
+          "swarm"
+        ]
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "$schema": "https://json-schema.org/draft/2020-12/schema"
+  }
+}

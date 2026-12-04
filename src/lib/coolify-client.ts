@@ -12,6 +12,17 @@ import type {
   VolumeBackupScheduleRequest,
   VolumeBackupScheduleResponse,
   UuidResponse,
+  CloneResourceRequest,
+  CloneResourceResponse,
+  RollbackImagesResponse,
+  RollbackApplicationRequest,
+  RollbackApplicationResponse,
+  SharedEnvironmentVariable,
+  CreateSharedEnvRequest,
+  UpdateSharedEnvRequest,
+  CreateSharedEnvResponse,
+  CreateDestinationRequest,
+  UpdateDestinationRequest,
   // Server types
   Server,
   ServerResource,
@@ -277,7 +288,7 @@ export class CoolifyApiError extends Error {
  * controller? Body signature shared with doctor — see api-shape.ts. Only a
  * routing miss is safe and useful to retry with a different method.
  */
-function isRoutingCatchAll(error: CoolifyApiError): boolean {
+export function isRoutingCatchAll(error: CoolifyApiError): boolean {
   return error.status === 404 && isRoutingCatchAllBody(error.body);
 }
 
@@ -343,7 +354,7 @@ export function errorHint(status: number, path: string): string | undefined {
   if (status === 404 && /\/destinations(\/|$)/.test(path)) {
     // Matches /servers/{uuid}/destinations too, where a 404 is just as likely a
     // wrong server uuid on a v4.2+ instance. Same ambiguity as /tags below.
-    return 'Destination endpoints (list_destinations) require Coolify v4.2+ — check with get_version. If your instance is already v4.2+, the server uuid may be wrong or belong to a different resource type. On older instances the destination uuid is visible in the UI under Server > Destinations, and `application`/`database`/`service` create still accept `destination_uuid` there.';
+    return 'Destination endpoints (list_destinations, destinations) require Coolify v4.2+, and renaming one needs v4.3+ — check with get_version. If your instance is already v4.2+, the server uuid may be wrong or belong to a different resource type. On older instances the destination uuid is visible in the UI under Server > Destinations, and `application`/`database`/`service` create still accept `destination_uuid` there.';
   }
   if (status === 404 && /\/tags(\/|$)/.test(path)) {
     // Both causes look identical from the status, so name both rather than
@@ -368,6 +379,20 @@ export function errorHint(status: number, path: string): string | undefined {
     // — that is the long-standing database dump schedule, which exists on 4.0
     // and must not be told it needs 4.2.
     return 'Volume backup schedules require Coolify v4.2+ (coollabsio/coolify volume backups) — check with `get_version`; on an older instance the route does not exist at all. If your instance is already v4.2+, the resource uuid or storage_uuid may be wrong. Note this is different from `database_backups`, which schedules database dumps and works on older versions. Upgrade: `curl -fsSL https://cdn.coollabs.io/coolify/install.sh | bash -s 4.2.0`';
+  }
+  // clone, rollback and shared (team/project/environment/server) env vars all
+  // arrived in v4.3.0 and are absent before it, so an older instance answers
+  // through the routing catch-all. Resource env vars (/applications/{uuid}/envs
+  // and friends) are long-standing and must not match: the shared-env pattern
+  // is anchored to the four shared scopes only.
+  if (
+    status === 404 &&
+    (/\/(clone|rollback|rollback-images)(\?|$)/.test(path) ||
+      /^\/(team|projects\/[\w-]+(\/environments\/[^/?]+)?|servers\/[\w-]+)\/envs(\/\d+)?(\?|$)/.test(
+        path,
+      ))
+  ) {
+    return 'clone, deployment rollback and shared_env require Coolify v4.3+ — check with `get_version`; on an older instance the route does not exist at all. If your instance is already v4.3+, the uuid, env_id or environment name may be wrong, or belong to a different resource type than this route.';
   }
   if (status === 404 && /\/[\w-]{8,}(\/|$)/.test(path)) {
     return 'The uuid may belong to a different resource type than requested (e.g. an application uuid used on a service/database route).';
@@ -551,6 +576,14 @@ function maskEnvVar(envVar: EnvironmentVariable): EnvironmentVariable {
     masked.real_value = MASKED_VALUE;
   }
   return masked;
+}
+
+/** Mask a shared variable's value unless the caller explicitly opts in. */
+function maskSharedEnvVar(envVar: SharedEnvironmentVariable): SharedEnvironmentVariable {
+  return {
+    ...envVar,
+    value: MASKED_VALUE,
+  };
 }
 
 /**
@@ -1049,6 +1082,35 @@ export class CoolifyClient {
   }
 
   // ===========================================================================
+  // Docker Destination endpoints (list is listDestinations, above)
+  // ===========================================================================
+
+  async getDestination(uuid: string): Promise<Destination> {
+    return this.request<Destination>(`/destinations/${uuid}`);
+  }
+
+  async createDestination(
+    serverUuid: string,
+    data: CreateDestinationRequest,
+  ): Promise<Destination> {
+    return this.request<Destination>(`/servers/${serverUuid}/destinations`, {
+      method: 'POST',
+      body: JSON.stringify(cleanRequestData(data)),
+    });
+  }
+
+  async updateDestination(uuid: string, data: UpdateDestinationRequest): Promise<Destination> {
+    return this.request<Destination>(`/destinations/${uuid}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async deleteDestination(uuid: string): Promise<MessageResponse> {
+    return this.request<MessageResponse>(`/destinations/${uuid}`, { method: 'DELETE' });
+  }
+
+  // ===========================================================================
   // Project endpoints
   // ===========================================================================
 
@@ -1097,7 +1159,9 @@ export class CoolifyClient {
     projectUuid: string,
     environmentNameOrUuid: string,
   ): Promise<Environment> {
-    return this.request<Environment>(`/projects/${projectUuid}/${environmentNameOrUuid}`);
+    return this.request<Environment>(
+      `/projects/${projectUuid}/${encodeURIComponent(environmentNameOrUuid)}`,
+    );
   }
 
   /**
@@ -1156,7 +1220,7 @@ export class CoolifyClient {
     environmentNameOrUuid: string,
   ): Promise<MessageResponse> {
     return this.request<MessageResponse>(
-      `/projects/${projectUuid}/environments/${environmentNameOrUuid}`,
+      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}`,
       {
         method: 'DELETE',
       },
@@ -1854,6 +1918,31 @@ export class CoolifyClient {
   }
 
   // ===========================================================================
+  // Resource Clone endpoints
+  // ===========================================================================
+
+  async cloneApplication(uuid: string, data: CloneResourceRequest): Promise<CloneResourceResponse> {
+    return this.request<CloneResourceResponse>(`/applications/${uuid}/clone`, {
+      method: 'POST',
+      body: JSON.stringify(cleanRequestData(data)),
+    });
+  }
+
+  async cloneDatabase(uuid: string, data: CloneResourceRequest): Promise<CloneResourceResponse> {
+    return this.request<CloneResourceResponse>(`/databases/${uuid}/clone`, {
+      method: 'POST',
+      body: JSON.stringify(cleanRequestData(data)),
+    });
+  }
+
+  async cloneService(uuid: string, data: CloneResourceRequest): Promise<CloneResourceResponse> {
+    return this.request<CloneResourceResponse>(`/services/${uuid}/clone`, {
+      method: 'POST',
+      body: JSON.stringify(cleanRequestData(data)),
+    });
+  }
+
+  // ===========================================================================
   // Deployment endpoints
   // ===========================================================================
 
@@ -1934,6 +2023,20 @@ export class CoolifyClient {
     };
   }
 
+  async listApplicationRollbackImages(uuid: string): Promise<RollbackImagesResponse> {
+    return this.request<RollbackImagesResponse>(`/applications/${uuid}/rollback-images`);
+  }
+
+  async rollbackApplication(
+    uuid: string,
+    data: RollbackApplicationRequest,
+  ): Promise<RollbackApplicationResponse> {
+    return this.request<RollbackApplicationResponse>(`/applications/${uuid}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
   // ===========================================================================
   // Team endpoints
   // ===========================================================================
@@ -1960,6 +2063,175 @@ export class CoolifyClient {
 
   async getCurrentTeamMembers(): Promise<TeamMember[]> {
     return this.request<TeamMember[]>('/teams/current/members');
+  }
+
+  // ===========================================================================
+  // Shared Environment Variable endpoints
+  // ===========================================================================
+
+  async listTeamSharedEnvVars(options?: {
+    reveal?: boolean;
+  }): Promise<SharedEnvironmentVariable[]> {
+    const envVars = await this.request<SharedEnvironmentVariable[]>('/team/envs');
+    return options?.reveal === true ? envVars : envVars.map(maskSharedEnvVar);
+  }
+
+  async createTeamSharedEnvVar(data: CreateSharedEnvRequest): Promise<CreateSharedEnvResponse> {
+    return this.request<CreateSharedEnvResponse>('/team/envs', {
+      method: 'POST',
+      body: JSON.stringify(cleanRequestData(data)),
+    });
+  }
+
+  async updateTeamSharedEnvVar(
+    envId: number,
+    data: UpdateSharedEnvRequest,
+    options?: { reveal?: boolean },
+  ): Promise<SharedEnvironmentVariable> {
+    const envVar = await this.request<SharedEnvironmentVariable>(`/team/envs/${envId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(cleanRequestData(data)),
+    });
+    return options?.reveal === true ? envVar : maskSharedEnvVar(envVar);
+  }
+
+  async deleteTeamSharedEnvVar(envId: number): Promise<MessageResponse> {
+    return this.request<MessageResponse>(`/team/envs/${envId}`, { method: 'DELETE' });
+  }
+
+  async listProjectSharedEnvVars(
+    projectUuid: string,
+    options?: { reveal?: boolean },
+  ): Promise<SharedEnvironmentVariable[]> {
+    const envVars = await this.request<SharedEnvironmentVariable[]>(
+      `/projects/${projectUuid}/envs`,
+    );
+    return options?.reveal === true ? envVars : envVars.map(maskSharedEnvVar);
+  }
+
+  async createProjectSharedEnvVar(
+    projectUuid: string,
+    data: CreateSharedEnvRequest,
+  ): Promise<CreateSharedEnvResponse> {
+    return this.request<CreateSharedEnvResponse>(`/projects/${projectUuid}/envs`, {
+      method: 'POST',
+      body: JSON.stringify(cleanRequestData(data)),
+    });
+  }
+
+  async updateProjectSharedEnvVar(
+    projectUuid: string,
+    envId: number,
+    data: UpdateSharedEnvRequest,
+    options?: { reveal?: boolean },
+  ): Promise<SharedEnvironmentVariable> {
+    const envVar = await this.request<SharedEnvironmentVariable>(
+      `/projects/${projectUuid}/envs/${envId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(cleanRequestData(data)),
+      },
+    );
+    return options?.reveal === true ? envVar : maskSharedEnvVar(envVar);
+  }
+
+  async deleteProjectSharedEnvVar(projectUuid: string, envId: number): Promise<MessageResponse> {
+    return this.request<MessageResponse>(`/projects/${projectUuid}/envs/${envId}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async listEnvironmentSharedEnvVars(
+    projectUuid: string,
+    environmentNameOrUuid: string,
+    options?: { reveal?: boolean },
+  ): Promise<SharedEnvironmentVariable[]> {
+    const envVars = await this.request<SharedEnvironmentVariable[]>(
+      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs`,
+    );
+    return options?.reveal === true ? envVars : envVars.map(maskSharedEnvVar);
+  }
+
+  async createEnvironmentSharedEnvVar(
+    projectUuid: string,
+    environmentNameOrUuid: string,
+    data: CreateSharedEnvRequest,
+  ): Promise<CreateSharedEnvResponse> {
+    return this.request<CreateSharedEnvResponse>(
+      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs`,
+      {
+        method: 'POST',
+        body: JSON.stringify(cleanRequestData(data)),
+      },
+    );
+  }
+
+  async updateEnvironmentSharedEnvVar(
+    projectUuid: string,
+    environmentNameOrUuid: string,
+    envId: number,
+    data: UpdateSharedEnvRequest,
+    options?: { reveal?: boolean },
+  ): Promise<SharedEnvironmentVariable> {
+    const envVar = await this.request<SharedEnvironmentVariable>(
+      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs/${envId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(cleanRequestData(data)),
+      },
+    );
+    return options?.reveal === true ? envVar : maskSharedEnvVar(envVar);
+  }
+
+  async deleteEnvironmentSharedEnvVar(
+    projectUuid: string,
+    environmentNameOrUuid: string,
+    envId: number,
+  ): Promise<MessageResponse> {
+    return this.request<MessageResponse>(
+      `/projects/${projectUuid}/environments/${encodeURIComponent(environmentNameOrUuid)}/envs/${envId}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async listServerSharedEnvVars(
+    serverUuid: string,
+    options?: { reveal?: boolean },
+  ): Promise<SharedEnvironmentVariable[]> {
+    const envVars = await this.request<SharedEnvironmentVariable[]>(`/servers/${serverUuid}/envs`);
+    return options?.reveal === true ? envVars : envVars.map(maskSharedEnvVar);
+  }
+
+  async createServerSharedEnvVar(
+    serverUuid: string,
+    data: CreateSharedEnvRequest,
+  ): Promise<CreateSharedEnvResponse> {
+    return this.request<CreateSharedEnvResponse>(`/servers/${serverUuid}/envs`, {
+      method: 'POST',
+      body: JSON.stringify(cleanRequestData(data)),
+    });
+  }
+
+  async updateServerSharedEnvVar(
+    serverUuid: string,
+    envId: number,
+    data: UpdateSharedEnvRequest,
+    options?: { reveal?: boolean },
+  ): Promise<SharedEnvironmentVariable> {
+    const envVar = await this.request<SharedEnvironmentVariable>(
+      `/servers/${serverUuid}/envs/${envId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(cleanRequestData(data)),
+      },
+    );
+    return options?.reveal === true ? envVar : maskSharedEnvVar(envVar);
+  }
+
+  async deleteServerSharedEnvVar(serverUuid: string, envId: number): Promise<MessageResponse> {
+    return this.request<MessageResponse>(`/servers/${serverUuid}/envs/${envId}`, {
+      method: 'DELETE',
+    });
   }
 
   // ===========================================================================
@@ -2288,6 +2560,13 @@ export class CoolifyClient {
     );
   }
 
+  async executeApplicationScheduledTask(uuid: string, taskUuid: string): Promise<MessageResponse> {
+    return this.request<MessageResponse>(
+      `/applications/${uuid}/scheduled-tasks/${taskUuid}/execute`,
+      { method: 'POST' },
+    );
+  }
+
   // ===========================================================================
   // Application Preview endpoints
   // ===========================================================================
@@ -2476,6 +2755,12 @@ export class CoolifyClient {
     return this.request<ScheduledTaskExecution[]>(
       `/services/${uuid}/scheduled-tasks/${taskUuid}/executions`,
     );
+  }
+
+  async executeServiceScheduledTask(uuid: string, taskUuid: string): Promise<MessageResponse> {
+    return this.request<MessageResponse>(`/services/${uuid}/scheduled-tasks/${taskUuid}/execute`, {
+      method: 'POST',
+    });
   }
 
   // ===========================================================================

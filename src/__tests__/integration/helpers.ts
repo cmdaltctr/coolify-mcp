@@ -7,26 +7,45 @@
 
 import { config } from 'dotenv';
 import { CoolifyClient } from '../../lib/coolify-client.js';
+import { resolveLiveCredentials, tokenRejectedMessage } from './credentials.js';
 
 // override: true because an empty COOLIFY_URL in the ambient environment
 // otherwise wins over .env and silently skips every test — and a skipped suite
 // reads exactly like a passing one, which is the failure these tests exist to
-// catch.
-config({ override: true });
+// catch. `parsed` records which values came from .env, for error messages.
+const fromDotenv = config({ override: true, quiet: true }).parsed ?? {};
 
-/** Trailing slashes produce `//api/v1/...`, which Coolify's catch-all 404s — making every "method rejected" assertion pass for the wrong reason. */
-export const COOLIFY_URL = process.env.COOLIFY_URL?.replace(/\/+$/, '');
-export const COOLIFY_TOKEN = process.env.COOLIFY_TOKEN;
+/** URL and token, from .env or the MCP server's own shell variables. See credentials.ts. */
+export const credentials = resolveLiveCredentials(process.env, fromDotenv);
+export const COOLIFY_URL = credentials.url.value;
+export const COOLIFY_TOKEN = credentials.token.value;
 
 export const hasCredentials = Boolean(COOLIFY_URL && COOLIFY_TOKEN);
 
 export function warnIfSkipped(suite: string): void {
   if (!hasCredentials) {
     console.warn(
-      `\n[${suite}] SKIPPED — COOLIFY_URL and COOLIFY_TOKEN are not set. ` +
+      `\n[${suite}] SKIPPED — no Coolify URL and token. Set COOLIFY_URL and COOLIFY_TOKEN ` +
+        '(e.g. in .env), or COOLIFY_BASE_URL and COOLIFY_ACCESS_TOKEN as for the MCP server. ' +
         'Nothing was verified against a real Coolify.\n',
     );
   }
+}
+
+// Every suite imports this module, so this hook runs once per suite before its
+// tests. A rejected token then fails each suite with one message that names
+// the file and variable it came from, instead of a bare "HTTP 401" per test.
+if (hasCredentials) {
+  global.beforeAll(async (): Promise<void> => {
+    const response = await fetch(`${COOLIFY_URL}/api/v1/version`, {
+      headers: { Authorization: `Bearer ${COOLIFY_TOKEN}` },
+    });
+    if (response.status === 401 || response.status === 403) {
+      const body = (await response.json().catch(() => ({}))) as { message?: unknown };
+      const serverMessage = typeof body.message === 'string' ? body.message : undefined;
+      throw new Error(tokenRejectedMessage(response.status, credentials, serverMessage));
+    }
+  }, 15000);
 }
 
 export const describeIf = (condition: boolean) =>

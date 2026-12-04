@@ -11,30 +11,31 @@ the table below misses a tool the roster has.
 
 ## The surface
 
-| Category             | Tools                                                                                                                                                                               |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Infrastructure**   | `get_infrastructure_overview`, `get_mcp_version`, `get_version`, `system` (health, list_resources, enable/disable API)                                                              |
-| **Diagnostics**      | `diagnose_app`, `diagnose_server`, `find_issues`                                                                                                                                    |
-| **Batch Operations** | `restart_project_apps`, `bulk_env_update`, `stop_all_apps`, `redeploy_project`                                                                                                      |
-| **Servers**          | `list_servers`, `get_server`, `validate_server`, `server_resources`, `server_domains`, `list_destinations`                                                                          |
-| **Projects**         | `projects` (list, get, create, update, delete via action param)                                                                                                                     |
-| **Environments**     | `environments` (list, get, create, delete, verify_app — prove an app is bound to an exact project environment — via action param)                                                   |
-| **Applications**     | `list_applications`, `get_application`, `application` (CRUD + move + delete_preview)                                                                                                |
-| **Databases**        | `list_databases`, `get_database`, `database` (create 8 types, update incl. public port, move, delete), `database_backups` (CRUD schedules, executions incl. delete)                 |
-| **Services**         | `list_services`, `get_service`, `service` (create, update, move, delete, list_containers; per-container `update_application` + `start/stop/restart_application`, Coolify v4.2+)     |
-| **Control**          | `control` (start/stop/restart for apps, databases, services)                                                                                                                        |
-| **Logs**             | `logs` (container logs for app, database, service; services need `container`), `application_logs` (superseded by `logs`)                                                            |
-| **Tags**             | `tags` (list, attach, detach for apps, databases, services; tag resources then `deploy` them together; Coolify v4.2+)                                                               |
-| **Env Vars**         | `env_vars` (CRUD + bulk_update for application, service, and database env vars)                                                                                                     |
-| **Storages**         | `storages` (list, create, update, delete persistent/file storages for apps, databases, services; `backup_set`/`backup_delete`/`backup_run` scheduled volume backups, Coolify v4.2+) |
-| **Scheduled Tasks**  | `scheduled_tasks` (list, create, update, delete, list_executions, run_once for apps and services)                                                                                   |
-| **Deployments**      | `list_deployments`, `deploy` (incl. wait-to-terminal-status), `deployment` (get, cancel, list_for_app)                                                                              |
-| **Private Keys**     | `private_keys` (list, get, create, update, delete via action param)                                                                                                                 |
-| **GitHub Apps**      | `github_apps` (list, get, create, update, delete, list_repos, list_branches)                                                                                                        |
-| **Teams**            | `teams` (list, get, get_members, get_current, get_current_members)                                                                                                                  |
-| **Cloud Tokens**     | `cloud_tokens` (Hetzner/DigitalOcean: list, get, create, update, delete, validate)                                                                                                  |
-| **Hetzner Cloud**    | `hetzner` (list_locations, list_server_types, list_images, list_ssh_keys, create_server)                                                                                            |
-| **Documentation**    | `search_docs` (search across the Coolify docs index, bundled so it works offline)                                                                                                   |
+| Category             | Tools                                                                                                                                                                                                            |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Infrastructure**   | `get_infrastructure_overview`, `get_mcp_version`, `get_version`, `system` (health, list_resources, enable/disable API)                                                                                           |
+| **Diagnostics**      | `diagnose_app`, `diagnose_server`, `find_issues`                                                                                                                                                                 |
+| **Batch Operations** | `restart_project_apps`, `bulk_env_update`, `stop_all_apps`, `redeploy_project`                                                                                                                                   |
+| **Servers**          | `list_servers`, `get_server`, `validate_server`, `server_resources`, `server_domains`, `list_destinations`, `destinations` (get, create, delete a Docker network destination, Coolify v4.2+; rename needs v4.3+) |
+| **Projects**         | `projects` (list, get, create, update, delete via action param)                                                                                                                                                  |
+| **Environments**     | `environments` (list, get, create, delete, verify_app — prove an app is bound to an exact project environment — via action param)                                                                                |
+| **Applications**     | `list_applications`, `get_application`, `application` (CRUD + move + delete_preview)                                                                                                                             |
+| **Databases**        | `list_databases`, `get_database`, `database` (create 8 types, update incl. public port, move, delete), `database_backups` (CRUD schedules, executions incl. delete)                                              |
+| **Services**         | `list_services`, `get_service`, `service` (create, update, move, delete, list_containers; per-container `update_application` + `start/stop/restart_application`, Coolify v4.2+)                                  |
+| **Cloning**          | `clone` (copy an application, database or service into a destination; `clone_volumes` also copies persistent data)                                                                                               |
+| **Control**          | `control` (start/stop/restart for apps, databases, services)                                                                                                                                                     |
+| **Logs**             | `logs` (container logs for app, database, service; services need `container`), `application_logs` (superseded by `logs`)                                                                                         |
+| **Tags**             | `tags` (list, attach, detach for apps, databases, services; tag resources then `deploy` them together; Coolify v4.2+)                                                                                            |
+| **Env Vars**         | `env_vars` (CRUD + bulk_update for application, service, and database env vars), `shared_env` (CRUD for inherited team, project, environment and server variables)                                               |
+| **Storages**         | `storages` (list, create, update, delete persistent/file storages for apps, databases, services; `backup_set`/`backup_delete`/`backup_run` scheduled volume backups, Coolify v4.2+)                              |
+| **Scheduled Tasks**  | `scheduled_tasks` (list, create, update, delete, list_executions, run_once for apps and services; run_once uses Coolify's execute-now route when present)                                                        |
+| **Deployments**      | `list_deployments`, `deploy` (incl. wait-to-terminal-status), `deployment` (get, cancel, list_for_app, rollback_images, rollback)                                                                                |
+| **Private Keys**     | `private_keys` (list, get, create, update, delete via action param)                                                                                                                                              |
+| **GitHub Apps**      | `github_apps` (list, get, create, update, delete, list_repos, list_branches)                                                                                                                                     |
+| **Teams**            | `teams` (list, get, get_members, get_current, get_current_members)                                                                                                                                               |
+| **Cloud Tokens**     | `cloud_tokens` (Hetzner/DigitalOcean: list, get, create, update, delete, validate)                                                                                                                               |
+| **Hetzner Cloud**    | `hetzner` (list_locations, list_server_types, list_images, list_ssh_keys, create_server)                                                                                                                         |
+| **Documentation**    | `search_docs` (search across the Coolify docs index, bundled so it works offline)                                                                                                                                |
 
 With two or more instances configured ([fleet mode](fleet.md)) every tool
 also takes an optional `instance`, and one extra tool, `list_instances`,
@@ -43,7 +44,7 @@ appears. Single-instance installs never see either.
 ## How the surface is shaped
 
 - **Consolidated by action.** Related operations share one tool with an
-  `action` parameter, so the whole tool list costs roughly 8,300 tokens
+  `action` parameter, so the whole tool list costs roughly 9,100 tokens
   instead of the 43,000 a tool-per-endpoint design cost in v1. The server
   should not eat your context window before you have asked anything.
 - **Summaries by default.** `list_*` tools return `uuid`/`name`/`status`
@@ -83,6 +84,19 @@ for the release you have). Three v4.2 changes are worth knowing about:
   not exist before it, so there is no older form to fall back to. On an
   earlier instance the `move` action reports the version requirement instead
   of a bare 404.
+
+Some tools need a newer Coolify than the rest of the surface. On an older
+instance their routes do not exist, and the error names the version:
+
+- **v4.2+:** `list_destinations`, and `destinations` get, create and delete.
+- **v4.3+:** `clone`, `shared_env`, `deployment` rollback_images and
+  rollback, and `destinations` update (rename).
+
+`scheduled_tasks` run_once works on every version. On v4.3+ it runs the
+command once through Coolify's execute-now route. On older versions that
+route is absent, so it falls back to a temporary every-minute cron task, and
+the command may run more than once before cleanup. The result's
+`execution_mode` says which path ran.
 
 State-changing endpoints also moved from GET to POST in v4.2. The client
 handles this for you across both eras, so no action is needed.

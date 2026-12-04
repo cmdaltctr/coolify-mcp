@@ -8,7 +8,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa)](https://github.com/sponsors/StuMason)
 
-Manage [Coolify](https://coolify.io/) from Claude, Cursor, or any MCP client: 45 tools for deploying, debugging, and operating your self-hosted PaaS in plain English. Destructive operations ask a human first; secrets stay masked.
+Manage [Coolify](https://coolify.io/) from Claude, Cursor, or any MCP client: 48 tools for deploying, debugging, and operating your self-hosted PaaS in plain English. Destructive operations ask a human first; secrets stay masked.
 
 📖 **[coolify-mcp.stumason.dev](https://coolify-mcp.stumason.dev)** · [Tool reference](docs/tools.md) · [Prompts and resources](docs/prompts-and-resources.md) · [Remote / HTTP mode](docs/http-mode.md) · [Fleet](docs/fleet.md) · [Doctor](docs/doctor.md) · [Safety and security](docs/security.md) · [Changelog](CHANGELOG.md)
 
@@ -36,6 +36,30 @@ Codex CLI is the same with `codex mcp add` and `--env`. For Cursor, Claude Deskt
       "command": "npx",
       "args": ["-y", "@masonator/coolify-mcp"],
       "env": {
+        "COOLIFY_BASE_URL": "https://your-coolify-instance.com",
+        "COOLIFY_ACCESS_TOKEN": "your-api-token"
+      }
+    }
+  }
+}
+```
+
+**From a local clone.** Build first, then replace the `npx` command above with `node /absolute/path/to/coolify-mcp/dist/index.js`:
+
+```bash
+git clone https://github.com/cmdaltctr/coolify-mcp.git
+cd coolify-mcp && npm install && npm run build
+```
+
+OpenCode takes the same command in `opencode.json` (project root or `~/.config/opencode/opencode.json`):
+
+```json
+{
+  "mcp": {
+    "coolify": {
+      "type": "local",
+      "command": ["node", "/absolute/path/to/coolify-mcp/dist/index.js"],
+      "environment": {
         "COOLIFY_BASE_URL": "https://your-coolify-instance.com",
         "COOLIFY_ACCESS_TOKEN": "your-api-token"
       }
@@ -72,7 +96,7 @@ Every tool takes an `action`; run one with no arguments and it lists what it acc
 - **Move across the whole estate.** `bulk_env_update`, `redeploy_project`, `stop_all_apps`, each behind a human confirmation that states the blast radius.
 - **Search the Coolify docs** with `search_docs`.
 
-Lists return `uuid`/`name`/`status` summaries, 90–99% smaller than the raw API; `get_*` tools fetch one resource in full. The whole tool list costs about 8,300 tokens of context.
+Lists return `uuid`/`name`/`status` summaries, 90–99% smaller than the raw API; `get_*` tools fetch one resource in full. The whole tool list costs about 9,100 tokens of context.
 
 ## Workflows, not just tools
 
@@ -118,6 +142,9 @@ Diagnose my shop.example.com app
 Find any issues in my infrastructure
 Deploy application {uuid} and wait for it to finish
 Update the DATABASE_URL env var for application {uuid}
+Clone application {uuid} into destination {destination_uuid}
+List project-level shared configuration for project {uuid}
+Show rollback images for application {uuid}, then roll back to {commit}
 Restart all applications in project {uuid} on instance staging
 How do I fix a 502 Bad Gateway error in Coolify?
 ```

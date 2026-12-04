@@ -244,6 +244,38 @@ describe('fleet mode (#367)', () => {
     await h.close();
   });
 
+  it('names the instance in suggested follow-up actions', async () => {
+    // Without it, an action suggested by a staging call runs on the default (prod).
+    fetchMock.mockImplementation(async (url: unknown) => {
+      const parsed = new URL(String(url));
+      if (parsed.pathname.endsWith('/applications/app-1')) {
+        return jsonResponse({ uuid: 'app-1', name: 'api', status: 'running:healthy' });
+      }
+      return jsonResponse({ message: 'Not found.' }, 404);
+    });
+    const h = await connect(new CoolifyMcpServer(fleetRegistry()));
+    const staging = JSON.parse(
+      await h.call('get_application', { uuid: 'app-1', instance: 'staging' }),
+    );
+    const prod = JSON.parse(await h.call('get_application', { uuid: 'app-1' }));
+    await h.close();
+
+    expect(staging._actions.length).toBeGreaterThan(0);
+    for (const action of staging._actions) expect(action.args.instance).toBe('staging');
+    for (const action of prod._actions) expect(action.args.instance).toBe('prod');
+  });
+
+  it('names the instance in next and previous page links', async () => {
+    const h = await connect(new CoolifyMcpServer(fleetRegistry()));
+    const page = JSON.parse(
+      await h.call('list_applications', { instance: 'staging', page: 2, per_page: 1 }),
+    );
+    await h.close();
+
+    expect(page._pagination.next.args).toEqual({ page: 3, per_page: 1, instance: 'staging' });
+    expect(page._pagination.prev.args).toEqual({ page: 1, per_page: 1, instance: 'staging' });
+  });
+
   it('rejects an unknown instance with the list of valid names, before any request', async () => {
     const h = await connect(new CoolifyMcpServer(fleetRegistry()));
     const text = await h.call('get_version', { instance: 'nope' });
